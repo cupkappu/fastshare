@@ -1,11 +1,13 @@
 # P2P Testing Setup - Single shared server
-# Both browser tabs connect to this single server for signaling
 #
 # Usage:
 #   1. Build: docker build -t fastshare:test .
-#   2. Run: docker compose -f docker-compose.test-p2p.yml up -d
-#   3. Open TWO browser tabs to http://localhost:8459
-#   4. Switch BOTH to P2P mode - they should discover each other
+#   2. Run (public mode, default): docker compose -f docker-compose.test-p2p.yml up -d
+#   3. Open browser tabs to http://localhost:8459
+#   4. Public mode default: pair with a one-time code (no discovery/broadcast).
+#      For trusted-LAN discovery smoke testing ONLY, opt in explicitly:
+#        TRUSTED_LAN_DISCOVERY=true docker compose -f docker-compose.test-p2p.yml up -d
+#      Never enable LAN discovery on an untrusted/public network.
 
 services:
   fastshare-server:
@@ -16,6 +18,10 @@ services:
     environment:
       - PORT=8459
       - HOST=0.0.0.0
+      - PUBLIC_MODE=${PUBLIC_MODE:-true}
+      - TRUSTED_LAN_DISCOVERY=${TRUSTED_LAN_DISCOVERY:-false}
+      - PAIRING_CODE_TTL_SECONDS=${PAIRING_CODE_TTL_SECONDS:-120}
+      - PAIRING_CODE_MAX_ATTEMPTS=${PAIRING_CODE_MAX_ATTEMPTS:-5}
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8459/"]
       interval: 10s

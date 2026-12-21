@@ -1,65 +1,117 @@
-import { Message } from '../types';
+import {
+  Message,
+  PairEstablishedPayload,
+  PairingConfig,
+  ServerHelloPayload,
+} from '../types';
 
 type MessageHandler = (message: Message) => void;
+type StateHandler = (state: 'open' | 'closed') => void;
+
+interface ServerErrorPayload {
+  code?: string;
+  message?: string;
+  originalType?: string;
+}
+
+function toServerError(payload: ServerErrorPayload): Error {
+  const error = new Error(payload.message || payload.code || 'Server error');
+  (error as Error & { code?: string }).code = payload.code;
+  return error;
+}
 
 class WSClient {
   private ws: WebSocket | null = null;
   private url: string;
-  private clientId: string | null = null;
+  private deviceId: string | null = null;
   private messageHandlers: Set<MessageHandler> = new Set();
+  private stateHandlers: Set<StateHandler> = new Set();
   private reconnectAttempts = 0;
   private maxReconnectAttempts = 5;
   private reconnectDelay = 1000;
+  private reconnectTimer: number | null = null;
   private shouldReconnect = true;
+  private serverConfig: ServerHelloPayload | null = null;
 
   constructor() {
-    // Dev (Vite 5173): /ws path is proxied to server 8459
-    // Prod (server 8459): WS is on root path
+    // Vite dev server (any port): /ws is proxied to the backend.
+    // Production static server: relay WS is on root path.
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsPath = window.location.port === '5173' ? '/ws' : '';
+    const wsPath = import.meta.env.DEV ? '/ws' : '';
     this.url = `${protocol}//${window.location.host}${wsPath}`;
   }
 
-  connect(): Promise<string> {
+  connect(deviceId?: string): Promise<string> {
     const self = this;
-    return new Promise(function(resolve, reject) {
+    return new Promise(function (resolve, reject) {
       self.shouldReconnect = true;
-      self.ws = new WebSocket(self.url);
+      if (deviceId) {
+        self.deviceId = deviceId;
+      }
+      if (self.reconnectTimer !== null) {
+        window.clearTimeout(self.reconnectTimer);
+        self.reconnectTimer = null;
+      }
+      const socket = new WebSocket(self.url);
+      self.ws = socket;
+      let settled = false;
 
-      self.ws.onopen = function() {
+      socket.onopen = function () {
+        if (self.ws !== socket) {
+          return;
+        }
         console.log('[WS] Connected');
         self.reconnectAttempts = 0;
-        // Dispatch custom event so UI can update
         window.dispatchEvent(new Event('ws-connected'));
+        self.notifyState('open');
+        if (!settled) {
+          settled = true;
+          resolve(self.deviceId || '');
+        }
       };
 
-      self.ws.onmessage = function(event) {
+      socket.onmessage = function (event) {
         try {
           const message: Message = JSON.parse(event.data);
           console.log('[WS] Received:', message.type);
-
-          if (message.type === 'welcome') {
-            self.clientId = message.clientId as string;
-            resolve(self.clientId);
+          if (message.type === 'hello') {
+            self.serverConfig = message.payload as ServerHelloPayload;
           }
-
-          self.messageHandlers.forEach(function(handler) { handler(message); });
+          self.messageHandlers.forEach(function (handler) {
+            handler(message);
+          });
         } catch (error) {
           console.error('[WS] Failed to parse message:', error);
         }
       };
 
-      self.ws.onerror = function(error) {
+      socket.onerror = function (error) {
         console.error('[WS] Error:', error);
-        reject(error);
+        if (!settled) {
+          settled = true;
+          reject(error);
+        }
       };
 
-      self.ws.onclose = function() {
+      socket.onclose = function () {
+        if (self.ws === socket) {
+          self.ws = null;
+        }
         console.log('[WS] Disconnected');
+        self.notifyState('closed');
         if (self.shouldReconnect && self.reconnectAttempts < self.maxReconnectAttempts) {
           self.reconnectAttempts++;
-          console.log('[WS] Reconnecting... (' + self.reconnectAttempts + '/' + self.maxReconnectAttempts + ')');
-          setTimeout(function() { self.connect().catch(function() {}); }, self.reconnectDelay * self.reconnectAttempts);
+          console.log(
+            '[WS] Reconnecting... (' +
+              self.reconnectAttempts +
+              '/' +
+              self.maxReconnectAttempts +
+              ')'
+          );
+          self.reconnectTimer = window.setTimeout(function () {
+            self.reconnectTimer = null;
+            self.connect().catch(function () {});
+          }, self.reconnectDelay * self.reconnectAttempts);
         }
       };
     });
@@ -67,9 +119,16 @@ class WSClient {
 
   disconnect() {
     this.shouldReconnect = false;
-    if (this.ws) {
-      this.ws.close();
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    const socket = this.ws;
+    if (socket) {
+      socket.onclose = null;
+      socket.close();
       this.ws = null;
+      this.notifyState('closed');
     }
   }
 
@@ -81,16 +140,132 @@ class WSClient {
     }
   }
 
-  register(name?: string) {
+  register(deviceId: string, name?: string) {
     const browserInfo = this.getBrowserInfo();
+    this.deviceId = deviceId;
     this.send({
       type: 'register',
       payload: {
+        deviceId,
         name: name || browserInfo.displayName,
         browser: browserInfo.browser,
-        os: browserInfo.os
-      }
+        os: browserInfo.os,
+        capabilities: ['text', 'file-transfer', 'short-code'],
+      },
     });
+  }
+
+  getClients() {
+    this.send({ type: 'clients' });
+  }
+
+  generateShortCode(): Promise<{
+    shortCode: string;
+    expiresAt: number;
+    ttlMs: number;
+    maxAttempts: number;
+  }> {
+    return this.request('generate-short-code', {}, 'short-code-generated');
+  }
+
+  verifyShortCode(shortCode: string): Promise<PairEstablishedPayload> {
+    return this.request('verify-short-code', { shortCode }, 'short-code-verified');
+  }
+
+  revokeShortCode(shortCode?: string): Promise<void> {
+    const payload: Record<string, unknown> = {};
+    if (shortCode) {
+      payload.shortCode = shortCode;
+    }
+    return this.request('revoke-short-code', payload, 'short-code-revoked').then(() => undefined);
+  }
+
+  lanConnect(to: string): Promise<PairEstablishedPayload> {
+    return this.request('lan-connect', { to }, 'pair-established');
+  }
+
+  sendText(sessionId: string, to: string, text: string) {
+    this.send({
+      type: 'text',
+      payload: {
+        sessionId,
+        from: this.deviceId,
+        to,
+        text,
+      },
+    });
+  }
+
+  sendPeerDisconnect(sessionId: string, to: string, reason = 'local-disconnect') {
+    this.send({
+      type: 'peer-disconnect',
+      payload: {
+        sessionId,
+        from: this.deviceId,
+        to,
+        reason,
+      },
+    });
+  }
+
+  private request<T>(
+    type: string,
+    payload: Record<string, unknown>,
+    expectedType: string
+  ): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        cleanup();
+        reject(new Error(`Timed out waiting for ${expectedType}`));
+      }, 10000);
+      const handler = (message: Message) => {
+        if (message.type === expectedType) {
+          cleanup();
+          resolve(message.payload as T);
+          return;
+        }
+        if (message.type === 'error') {
+          const errorPayload = (message.payload || {}) as ServerErrorPayload;
+          if (errorPayload.originalType && errorPayload.originalType !== type) {
+            return;
+          }
+          cleanup();
+          reject(toServerError(errorPayload));
+        }
+      };
+      const cleanup = () => {
+        window.clearTimeout(timer);
+        this.messageHandlers.delete(handler);
+      };
+      this.messageHandlers.add(handler);
+      this.send({ type, payload });
+    });
+  }
+
+  onMessage(handler: MessageHandler) {
+    this.messageHandlers.add(handler);
+    return () => this.messageHandlers.delete(handler);
+  }
+
+  onState(handler: StateHandler) {
+    this.stateHandlers.add(handler);
+    return () => this.stateHandlers.delete(handler);
+  }
+
+  private notifyState(state: 'open' | 'closed') {
+    this.stateHandlers.forEach((handler) => handler(state));
+  }
+
+  getDeviceId() {
+    return this.deviceId;
+  }
+
+  getServerConfig(): { publicMode: boolean; discoveryEnabled: boolean; pairing: PairingConfig } | null {
+    return this.serverConfig;
+  }
+
+  isConnected() {
+    return this.ws?.readyState === WebSocket.OPEN;
   }
 
   private getBrowserInfo() {
@@ -111,34 +286,6 @@ class WSClient {
 
     const displayName = `${browser} (${os})`;
     return { displayName, browser, os };
-  }
-
-  getClients() {
-    this.send({ type: 'clients' });
-  }
-
-  sendText(to: string, text: string) {
-    this.send({
-      type: 'text',
-      payload: { to, text }
-    });
-  }
-
-  onMessage(handler: MessageHandler) {
-    this.messageHandlers.add(handler);
-    return () => this.messageHandlers.delete(handler);
-  }
-
-  getClientId() {
-    return this.clientId;
-  }
-
-  isConnected() {
-    return this.ws?.readyState === WebSocket.OPEN;
-  }
-
-  getWS() {
-    return this.ws;
   }
 }
 
