@@ -18,7 +18,7 @@ services:
       - PORT=8459
       - HOST=0.0.0.0
     healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8459/"]
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8459/"]
       interval: 30s
       timeout: 10s
       retries: 3

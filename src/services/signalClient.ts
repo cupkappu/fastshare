@@ -174,6 +174,16 @@ class SignalClient {
     });
   }
 
+  sendPeerDisconnect(to: string) {
+    this.send({
+      type: 'peer-disconnect',
+      payload: {
+        from: this.deviceId,
+        to
+      }
+    });
+  }
+
   sendIceCandidate(to: string, candidate: RTCIceCandidateInit) {
     this.send({
       type: 'ice-candidate',

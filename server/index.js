@@ -187,7 +187,7 @@ class FileTransferServer {
       case 'register':
         return this.handleP2PRegister(ws, message.payload);
       case 'discover':
-        this.handleP2PDiscover(ws);
+        this.handleP2PDiscover(ws, deviceId);
         return deviceId;
       case 'generate-short-code':
         this.handleGenerateShortCode(ws, message.payload);
@@ -206,6 +206,9 @@ class FileTransferServer {
         return deviceId;
       case 'ice-candidate':
         this.handleP2PIceCandidate(ws, message.payload);
+        return deviceId;
+      case 'peer-disconnect':
+        this.handleP2PPeerDisconnect(ws, message.payload, deviceId);
         return deviceId;
       case 'heartbeat':
         this.sendP2P(ws, { type: 'heartbeat-ack', payload: { timestamp: Date.now() } });
@@ -238,8 +241,9 @@ class FileTransferServer {
     return deviceId;
   }
 
-  handleP2PDiscover(ws) {
+  handleP2PDiscover(ws, deviceId) {
     const devices = Array.from(this.p2pClients.entries())
+      .filter(([id]) => id !== deviceId)
       .map(([id, client]) => ({
         deviceId: id,
         displayName: client.displayName,
@@ -343,6 +347,12 @@ class FileTransferServer {
       return;
     }
 
+    const senderDeviceId = this.findP2PDeviceIdBySocket(ws) || payload.from;
+    if (senderDeviceId && senderDeviceId === to) {
+      this.sendP2PError(ws, 'INVALID_FORMAT', 'Cannot connect to self');
+      return;
+    }
+
     const targetDevice = this.p2pClients.get(to);
     if (!targetDevice) {
       this.sendP2PError(ws, 'DEVICE_NOT_FOUND', 'Target device not found');
@@ -352,14 +362,14 @@ class FileTransferServer {
     this.sendP2P(targetDevice.ws, {
       type: 'offer',
       payload: {
-        from: payload.from,
+        from: senderDeviceId,
         to,
         sdp
       }
     });
 
-    this.sendP2P(ws, { type: 'offer-forwarded', payload: { from: payload.from, to } });
-    logger.info('P2P offer forwarded', { from: payload.from, to });
+    this.sendP2P(ws, { type: 'offer-forwarded', payload: { from: senderDeviceId, to } });
+    logger.info('P2P offer forwarded', { from: senderDeviceId, to });
   }
 
   handleP2PAnswer(ws, payload) {
@@ -412,6 +422,22 @@ class FileTransferServer {
     this.sendP2P(ws, { type: 'ice-candidate-forwarded', payload: { from: payload.from, to } });
   }
 
+  handleP2PPeerDisconnect(ws, payload, deviceId) {
+    const { to } = payload || {};
+    if (!to) {
+      this.sendP2PError(ws, 'INVALID_FORMAT', 'to required');
+      return;
+    }
+    const from = deviceId || payload?.from;
+    const targetDevice = this.p2pClients.get(to);
+    if (targetDevice) {
+      this.sendP2P(targetDevice.ws, {
+        type: 'peer-disconnect',
+        payload: { from, to }
+      });
+    }
+  }
+
   generateShortCode(deviceId) {
     // Generate 6-character base32 random string
     const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -444,20 +470,28 @@ class FileTransferServer {
   }
 
   broadcastP2PDeviceList() {
-    const devices = Array.from(this.p2pClients.entries())
-      .map(([id, client]) => ({
-        deviceId: id,
-        displayName: client.displayName,
-        status: client.status,
-        lastSeenAt: client.lastSeenAt
-      }));
-
     for (const [deviceId, client] of this.p2pClients.entries()) {
       if (client.ws.readyState === WebSocket.OPEN) {
-        // Send device list to each device
+        const devices = Array.from(this.p2pClients.entries())
+          .filter(([id]) => id !== deviceId)
+          .map(([id, peer]) => ({
+            deviceId: id,
+            displayName: peer.displayName,
+            status: peer.status,
+            lastSeenAt: peer.lastSeenAt
+          }));
         this.sendP2P(client.ws, { type: 'device-list', payload: { devices } });
       }
     }
+  }
+
+  findP2PDeviceIdBySocket(ws) {
+    for (const [deviceId, client] of this.p2pClients.entries()) {
+      if (client.ws === ws) {
+        return deviceId;
+      }
+    }
+    return null;
   }
 
   sendP2P(ws, message) {

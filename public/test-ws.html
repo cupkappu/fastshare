@@ -39,7 +39,7 @@
   <h1>FastShare WebSocket Connection Test</h1>
   
   <div class="status">
-    <strong>Server URL:</strong> <span id="url">ws://localhost:8080/signal</span>
+    <strong>Server URL:</strong> <span id="url"></span>
   </div>
   
   <div class="status">
@@ -62,6 +62,8 @@
     let ws = null;
     const statusEl = document.getElementById('status');
     const logEl = document.getElementById('log');
+    const signalUrl = `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/signal`;
+    document.getElementById('url').textContent = signalUrl;
     
     function log(message, type = 'info') {
       const div = document.createElement('div');
@@ -72,7 +74,7 @@
     }
     
     function connect() {
-      const url = 'ws://localhost:8080/signal';
+      const url = signalUrl;
       log(`Connecting to ${url}...`, 'info');
       
       ws = new WebSocket(url);
