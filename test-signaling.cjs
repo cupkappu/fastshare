@@ -8,7 +8,7 @@
 const WebSocket = require('ws');
 
 // Try multiple ports
-const PORTS = [8082, 8081, 8080];
+const PORTS = [8459];
 let SERVER_URL = null;
 
 function sleep(ms) {
@@ -21,7 +21,7 @@ function findServer() {
     let pending = PORTS.length;
     
     for (const port of PORTS) {
-      const url = `ws://localhost:${port}/signal`;
+      const url = `ws://127.0.0.1:${port}/signal`;
       const ws = new WebSocket(url);
       
       ws.on('open', () => {
@@ -54,7 +54,7 @@ async function testSignalingServer() {
   const server = await findServer();
   
   if (!server) {
-    console.error('✗ Could not find signaling server on ports 8080, 8081, 8082');
+    console.error('✗ Could not find signaling server on port 8459');
     console.error('\nMake sure the signaling server is running:');
     console.error('  npm run server');
     console.error('Or use the auto-start script:');

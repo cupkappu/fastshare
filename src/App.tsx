@@ -7,6 +7,7 @@ import { TransferProgress } from './components/TransferProgress';
 import { ConnectionStatus } from './components/ConnectionStatus';
 import { SharedTextBox } from './components/SharedTextBox';
 import { fileTransferService } from './services/fileTransfer';
+import { detectCryptoCapabilities } from './utils/sha256';
 import { FileTransfer, TransferMode } from './types';
 
 export default function App() {
@@ -36,6 +37,8 @@ export default function App() {
   const [shortCodeInput, setShortCodeInput] = useState('');
   const [showShortCodeModal, setShowShortCodeModal] = useState(false);
 
+  const cryptoCapabilities = detectCryptoCapabilities();
+
   // Update relay remote client when selection changes
   useEffect(() => {
     if (mode === 'relay' && selectedClientId) {
@@ -45,7 +48,7 @@ export default function App() {
 
   useEffect(() => {
     const handleFileIncoming = ((event: CustomEvent) => {
-      const { transferId, fromName, fileName, fileSize } = event.detail;
+      const { transferId, fromName, fileName, fileSize, fileType: incomingFileType, mimeType } = event.detail;
       setTransfers((prev) => {
         // Deduplicate - skip if already exists
         if (prev.some(t => t.transferId === transferId)) {
@@ -58,7 +61,7 @@ export default function App() {
             transferId,
             fileName,
             fileSize,
-            fileType: '',
+            fileType: mimeType || incomingFileType || '',
             progress: 0,
             status: 'transferring',
             direction: 'incoming',
@@ -81,7 +84,7 @@ export default function App() {
       const { transferId, blob, fileName } = event.detail;
       setTransfers((prev) =>
         prev.map((t) =>
-          t.transferId === transferId ? { ...t, status: 'complete', progress: 1 } : t
+          t.transferId === transferId ? { ...t, status: 'complete', progress: 1, error: undefined } : t
         )
       );
 
@@ -90,15 +93,27 @@ export default function App() {
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = fileName;
+        a.download = fileName || 'download';
         a.click();
         URL.revokeObjectURL(url);
       }
     }) as EventListener;
 
+    const handleFileFailed = ((event: CustomEvent) => {
+      const { transferId, error: failure } = event.detail;
+      setTransfers((prev) =>
+        prev.map((t) =>
+          t.transferId === transferId
+            ? { ...t, status: 'error', error: failure || 'Transfer failed' }
+            : t
+        )
+      );
+    }) as EventListener;
+
     window.addEventListener('file-incoming', handleFileIncoming);
     window.addEventListener('file-progress', handleFileProgress);
     window.addEventListener('file-complete', handleFileComplete);
+    window.addEventListener('file-failed', handleFileFailed);
 
     const handleLocalTextUpdate = ((event: CustomEvent) => {
       const { content } = event.detail;
@@ -115,6 +130,7 @@ export default function App() {
       window.removeEventListener('file-incoming', handleFileIncoming);
       window.removeEventListener('file-progress', handleFileProgress);
       window.removeEventListener('file-complete', handleFileComplete);
+      window.removeEventListener('file-failed', handleFileFailed);
       window.removeEventListener('local-text-update', handleLocalTextUpdate);
     };
   }, [sendText, sendRelayText, mode]);
@@ -149,10 +165,12 @@ export default function App() {
           )
         );
       })
-      .catch(() => {
+      .catch((err) => {
         setTransfers((prev) =>
           prev.map((t) =>
-            t.transferId === transferId ? { ...t, status: 'error' } : t
+            t.transferId === transferId
+              ? { ...t, status: 'error', error: err instanceof Error ? err.message : 'Transfer failed' }
+              : t
           )
         );
       });
@@ -183,10 +201,12 @@ export default function App() {
           t.transferId === transferId ? { ...t, status: 'complete', progress: 1 } : t
         )
       );
-    } catch {
+    } catch (err) {
       setTransfers((prev) =>
         prev.map((t) =>
-          t.transferId === transferId ? { ...t, status: 'error' } : t
+          t.transferId === transferId
+            ? { ...t, status: 'error', error: err instanceof Error ? err.message : 'Transfer failed' }
+            : t
         )
       );
     }
@@ -231,8 +251,23 @@ export default function App() {
   const currentConnected = mode === 'relay' ? (connected && !!selectedClientId) : p2pConnected;
   const currentConnecting = mode === 'p2p' ? p2pConnecting : false;
 
+  const showContextNotice = !cryptoCapabilities.isSecureContext || !cryptoCapabilities.hasWebCrypto;
+  const contextNotice = !cryptoCapabilities.isSecureContext
+    ? `当前通过非安全 HTTP 上下文访问：${
+        cryptoCapabilities.hasWebCrypto
+          ? ''
+          : '浏览器未提供 Web Crypto，文件校验将使用本地打包的 SHA-256 回退，'
+      }传输功能保持可用。建议通过可信 HTTPS 反向代理访问。`
+    : !cryptoCapabilities.hasWebCrypto
+      ? '当前浏览器未提供 Web Crypto (crypto.subtle)：文件校验将使用本地打包的 SHA-256 实现，传输功能保持可用。'
+      : '';
+
   return (
-    <div className="app">
+    <div
+      className="app"
+      data-secure-context={cryptoCapabilities.isSecureContext ? 'true' : 'false'}
+      data-sha256-provider={cryptoCapabilities.sha256Provider}
+    >
       <header className="app-header">
         <h1>FastShare</h1>
         <div className="mode-switch">
@@ -258,6 +293,10 @@ export default function App() {
       </header>
 
       {currentError && <div className="error-message">{currentError}</div>}
+
+      {showContextNotice && (
+        <div className="context-notice" role="status">{contextNotice}</div>
+      )}
 
       <main className="app-main">
         <section className="device-section">
@@ -293,6 +332,7 @@ export default function App() {
                         {discoveredDevices.map((device) => (
                           <li
                             key={device.deviceId}
+                            data-device-id={device.deviceId}
                             className="device-item"
                             onClick={() => connect(device.deviceId)}
                           >

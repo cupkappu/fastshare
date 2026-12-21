@@ -39,6 +39,9 @@ export function TransferProgress({ transfers, onCancel }: TransferProgressProps)
                  transfer.status === 'error' ? 'Error' :
                  `${Math.round(transfer.progress * 100)}%`}
               </span>
+              {transfer.error && (
+                <span className="transfer-error">{transfer.error}</span>
+              )}
             </div>
             {onCancel && transfer.status === 'transferring' && (
               <button

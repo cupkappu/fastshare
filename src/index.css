@@ -86,6 +86,17 @@ body {
   text-align: center;
 }
 
+.context-notice {
+  background: #fff8e1;
+  color: #7a4f01;
+  border: 1px solid #ffe082;
+  padding: 12px 16px;
+  border-radius: 8px;
+  margin-bottom: 20px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
 .app-main {
   display: flex;
   flex-direction: column;
@@ -273,6 +284,17 @@ body {
   color: #666;
   min-width: 40px;
   text-align: right;
+}
+
+.transfer-status:has(.transfer-error) {
+  flex-wrap: wrap;
+}
+
+.transfer-error {
+  flex: 0 0 100%;
+  color: #c62828;
+  font-size: 12px;
+  word-break: break-word;
 }
 
 .cancel-btn {
