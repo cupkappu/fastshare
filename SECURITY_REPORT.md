@@ -2,6 +2,7 @@
 
 **Date**: 2026-12-21
 **Branch**: `feat/public-mode-pairing-security` (based on `origin/main` at `4ec0746`)
+**PR**: https://github.com/cupkappu/fastshare/pull/3 (draft, open; commits `bf6367a` + `f9783c5`)
 **Deployment**: none. Not merged. Not deployed. No production systems, real domains, or other devices were touched; all tests used isolated loopback servers, temporary local TLS certs, browser profiles, and synthetic data.
 
 ## 1. What changed
@@ -41,6 +42,7 @@ Local environment: macOS arm64, Node v26.5.0, npm 11.17.0. Local Chromium: syste
 | Secure-context / HTTP / HTTPS+wss regression | `tests/e2e/secure-context-e2e.spec.ts` (3 envs, explicit LAN flag) | PASS (54.1s standalone; 3/3) |
 | Shared/basic regressions | `basic.spec.ts` (7), `shared-textbox-relay.spec.ts` (7), `shared-textbox-p2p.spec.ts` (9) | PASS as part of 32 |
 | Signaling/relay smoke script | `PORT=8459 HOST=127.0.0.1 node server/index.js` + `node test-signaling.cjs` | PASS — public default, empty discovery, code generated (format/TTL OK, value not logged), unpaired rejected `NOT_PAIRED`, pairing bound session, forged source `FORBIDDEN_SOURCE`, disconnect observed; server log scanned for `[A-Z2-7]{6}-[A-Z2-7]{2}` → none |
+| Remote GitHub Actions CI (PR #3, run 50726317152) | `build` job (`npm ci`, `npm run type-check`, `npm run build`) + `test` job (`npm test`, Ubuntu/Node 20, parsed Chromium) | **build PASS (18s), test PASS (1m37s)**; `docker` job skipped by workflow because it only runs on pushes to main/develop. First CI run caught a missing `dist` build in protocol-security's readiness probe; fixed in `f9783c5` by building in `beforeAll` (reproduced locally with `dist` deleted: protocol 4 passed), rerun green. |
 
 Test count breakdown: 7 basic + 4 protocol-security + 2 public-browser + 3 secure-context + 9 shared-p2p + 7 shared-relay = 32.
 
@@ -58,7 +60,7 @@ Test count breakdown: 7 basic + 4 protocol-security + 2 public-browser + 3 secur
 | Explicit-only trusted LAN discovery + original regression | `protocol-security` test 4: default public rejects `lan-connect`; LAN backend (explicit flag) lists/broadcasts devices and clients (no IP fields), `lan-connect` creates session, forged messages rejected, disconnect/reconnect cleanup; original `secure-context-e2e.spec.ts` regression (LAN HTTP non-secure SHA fallback, localhost WebCrypto, trusted HTTPS + wss proxy with 101 upgrade probe and spoofed forwarded request) passes with explicit server env. |
 | A/B/C both modes, bidirectional file hashes, text/images, proxy wss + HTTP regression | Browser public tests A/B/C: P2P and Relay no-leak checks, short-code UI pairing, bidirectional text, inline pasted image equality, bidirectional files verified by downloaded bytes + SHA-256 (`file-transfer-*` annotations), disconnect/reconnect; secure-context tests cover HTTP non-secure, localhost HTTP, trusted HTTPS+wss proxy. |
 | UI/docs/config examples/dual-host steps/automated tests | Public-mode + TTL/attempt banner; live expiry countdown; pairing panel in both modes; `README.md` config table/reverse proxy + Authelia guidance (outer access control vs app pairing), dual-host A/B/C checklist; `.env.example`; Compose env defaults; contract v2; new/updated Playwright specs. |
-| Build and CI | `npm run type-check` + `npm run build` PASS; full suite replicated with `CI=true` workers=1 PASS (32/32); `.github/workflows/ci.yml` untouched and uses same `npm ci`, type-check, build, Playwright install/test steps. |
+| Build and CI | `npm run type-check` + `npm run build` PASS; full suite replicated with `CI=true` workers=1 PASS (32/32); remote GitHub Actions build + test jobs PASS (run 50726317152); `.github/workflows/ci.yml` untouched and uses same `npm ci`, type-check, build, Playwright install/test steps. |
 
 ### Machine-readable test annotations (pushed by the specs)
 
