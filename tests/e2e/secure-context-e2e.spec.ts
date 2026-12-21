@@ -436,6 +436,11 @@ async function openClient(
   });
   await page.goto(url);
   await page.waitForSelector('h1', { timeout: 15000 });
+  await page.waitForFunction(
+    () => /^peer-[a-f0-9]{24}$/.test(localStorage.getItem('p2p-device-id') || ''),
+    undefined,
+    { timeout: 10000 }
+  );
   return { label, context, page, logs, pageErrors, downloads };
 }
 
@@ -1502,6 +1507,10 @@ test.describe('Secure-context, SHA-256 fallback, and full P2P transfer paths', (
         ...process.env,
         PORT: String(backendPort),
         HOST: '127.0.0.1',
+        PUBLIC_MODE: 'false',
+        TRUSTED_LAN_DISCOVERY: 'true',
+        PAIRING_CODE_TTL_SECONDS: '120',
+        PAIRING_CODE_MAX_ATTEMPTS: '5',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -1546,6 +1555,7 @@ test.describe('Secure-context, SHA-256 fallback, and full P2P transfer paths', (
 
     browser = await chromium.launch({
       headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
       args: [
         '--host-resolver-rules=MAP fastshare.test 127.0.0.1',
         `--ignore-certificate-errors-spki-list=${spki}`,

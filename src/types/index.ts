@@ -44,3 +44,28 @@ export interface P2PDevice {
 }
 
 export type TransferMode = 'relay' | 'p2p';
+
+export interface PairingConfig {
+  codeTtlMs: number;
+  maxAttempts: number;
+  verifyWindowMs?: number;
+}
+
+export interface ServerHelloPayload {
+  protocol: number;
+  publicMode: boolean;
+  discoveryEnabled: boolean;
+  pairing: PairingConfig;
+}
+
+export interface PairedPeer {
+  deviceId: string;
+  displayName: string;
+}
+
+export interface PairEstablishedPayload {
+  sessionId: string;
+  role: string;
+  reason: string;
+  peer: PairedPeer;
+}

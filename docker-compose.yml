@@ -6,6 +6,19 @@
 #
 #   2. Run with:
 #      docker compose up -d
+#
+# Default posture is PUBLIC_MODE (pairing-code only, no discovery/broadcast).
+# PUBLIC_MODE=true/UNSET + TRUSTED_LAN_DISCOVERY=true is a conflict and the
+# server refuses to start; trusted-LAN discovery requires both
+# PUBLIC_MODE=false and TRUSTED_LAN_DISCOVERY=true on an isolated trusted LAN.
+# Never enable discovery on an internet-facing deployment. The default port
+# binding is loopback-only (127.0.0.1:${PORT:-8459}:8459): expose it through a
+# whole-origin reverse proxy with trusted-user auth (for example Caddy +
+# Authelia covering HTTP, /signal, and /ws). For isolated trusted-LAN direct
+# access only, explicitly override the published port to
+# 0.0.0.0:${PORT:-8459}:8459 with a local compose override (or use
+# docker-compose.test-p2p.yml for the documented LAN lab flow). Never use proxy
+# headers as identity.
 
 services:
   fastshare:
@@ -13,10 +26,17 @@ services:
     container_name: fastshare
     restart: unless-stopped
     ports:
-      - "${PORT:-8459}:8459"
+      - "127.0.0.1:${PORT:-8459}:8459"
     environment:
       - PORT=8459
       - HOST=0.0.0.0
+      - PUBLIC_MODE=${PUBLIC_MODE:-true}
+      - TRUSTED_LAN_DISCOVERY=${TRUSTED_LAN_DISCOVERY:-false}
+      - PAIRING_CODE_TTL_SECONDS=${PAIRING_CODE_TTL_SECONDS:-120}
+      - PAIRING_CODE_MAX_ATTEMPTS=${PAIRING_CODE_MAX_ATTEMPTS:-5}
+      - PAIRING_VERIFY_WINDOW_SECONDS=${PAIRING_VERIFY_WINDOW_SECONDS:-60}
+      - RELAY_TRANSFER_IDLE_TTL_SECONDS=${RELAY_TRANSFER_IDLE_TTL_SECONDS:-300}
+      - TRANSFER_PRUNE_INTERVAL_MS=${TRANSFER_PRUNE_INTERVAL_MS:-2000}
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8459/"]
       interval: 30s

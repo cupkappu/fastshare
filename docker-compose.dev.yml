@@ -1,5 +1,12 @@
 # Local development with hot reload
 # Run: docker compose -f docker-compose.dev.yml up
+#
+# Public mode is the default: pair through one-time codes; discovery/broadcast
+# are off. For trusted-LAN smoke testing only, set both PUBLIC_MODE=false and
+# TRUSTED_LAN_DISCOVERY=true explicitly; PUBLIC_MODE=true + discovery=true
+# refuses startup. Never enable discovery on public networks. This development
+# file publishes ports on all interfaces for local/Vite convenience; use
+# docker-compose.yml (loopback-bound) behind the reverse proxy for deployment.
 
 services:
   fastshare:
@@ -14,6 +21,13 @@ services:
     environment:
       - PORT=8459
       - HOST=0.0.0.0
+      - PUBLIC_MODE=${PUBLIC_MODE:-true}
+      - TRUSTED_LAN_DISCOVERY=${TRUSTED_LAN_DISCOVERY:-false}
+      - PAIRING_CODE_TTL_SECONDS=${PAIRING_CODE_TTL_SECONDS:-120}
+      - PAIRING_CODE_MAX_ATTEMPTS=${PAIRING_CODE_MAX_ATTEMPTS:-5}
+      - PAIRING_VERIFY_WINDOW_SECONDS=${PAIRING_VERIFY_WINDOW_SECONDS:-60}
+      - RELAY_TRANSFER_IDLE_TTL_SECONDS=${RELAY_TRANSFER_IDLE_TTL_SECONDS:-300}
+      - TRANSFER_PRUNE_INTERVAL_MS=${TRANSFER_PRUNE_INTERVAL_MS:-2000}
     volumes:
       - ./src:/app/src
       - ./server:/app/server
@@ -30,3 +44,9 @@ services:
     environment:
       - PORT=8459
       - HOST=0.0.0.0
+      - PUBLIC_MODE=${PUBLIC_MODE:-true}
+      - TRUSTED_LAN_DISCOVERY=${TRUSTED_LAN_DISCOVERY:-false}
+      - PAIRING_CODE_TTL_SECONDS=${PAIRING_CODE_TTL_SECONDS:-120}
+      - PAIRING_CODE_MAX_ATTEMPTS=${PAIRING_CODE_MAX_ATTEMPTS:-5}
+      - RELAY_TRANSFER_IDLE_TTL_SECONDS=${RELAY_TRANSFER_IDLE_TTL_SECONDS:-300}
+      - TRANSFER_PRUNE_INTERVAL_MS=${TRANSFER_PRUNE_INTERVAL_MS:-2000}
