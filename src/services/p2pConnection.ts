@@ -5,7 +5,7 @@ const ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun1.l.google.com:19302' }
 ];
 
-type ConnectionState = 'new' | 'connecting' | 'connected' | 'failed' | 'closed';
+type ConnectionState = 'new' | 'connecting' | 'connected' | 'disconnected' | 'failed' | 'closed';
 
 export interface P2PConnectionEvents {
   onStateChange: (state: ConnectionState) => void;
@@ -46,9 +46,12 @@ export class P2PConnection {
 
     await this.peerConnection!.setRemoteDescription(sdp);
 
-    // Process any queued ICE candidates
     for (const candidate of this.iceCandidatesQueue) {
-      await this.peerConnection!.addIceCandidate(candidate);
+      try {
+        await this.peerConnection!.addIceCandidate(candidate);
+      } catch (error) {
+        console.warn('[P2PConnection] Failed to add queued ICE candidate:', error);
+      }
     }
     this.iceCandidatesQueue = [];
 
@@ -63,17 +66,14 @@ export class P2PConnection {
       return;
     }
 
-    // Check if connection is in a valid state to receive answer
     const state = this.peerConnection.signalingState;
     console.log('[P2PConnection] handleAnswer, signaling state:', state);
 
-    // If already stable, ignore (answer already processed)
     if (state === 'stable') {
       console.log('[P2PConnection] Connection already stable, ignoring answer');
       return;
     }
 
-    // If closed, cannot process answer
     if (state === 'closed') {
       console.warn('[P2PConnection] Connection closed, cannot process answer');
       return;
@@ -82,7 +82,6 @@ export class P2PConnection {
     try {
       await this.peerConnection.setRemoteDescription(sdp);
 
-      // Process any queued ICE candidates
       for (const candidate of this.iceCandidatesQueue) {
         try {
           await this.peerConnection.addIceCandidate(candidate);
@@ -123,6 +122,7 @@ export class P2PConnection {
   }
 
   close() {
+    const wasClosed = this.state === 'closed';
     if (this.controlChannel) {
       this.controlChannel.close();
       this.controlChannel = null;
@@ -140,7 +140,9 @@ export class P2PConnection {
       this.peerConnection = null;
     }
     this.state = 'closed';
-    this.events.onStateChange('closed');
+    if (!wasClosed) {
+      this.events.onStateChange('closed');
+    }
   }
 
   private createPeerConnection() {
@@ -165,6 +167,10 @@ export class P2PConnection {
           this.state = 'connected';
           this.events.onStateChange('connected');
           break;
+        case 'disconnected':
+          this.state = 'disconnected';
+          this.events.onStateChange('disconnected');
+          break;
         case 'failed':
           this.state = 'failed';
           this.events.onStateChange('failed');
@@ -181,7 +187,6 @@ export class P2PConnection {
       console.log('[P2PConnection] ICE connection state:', this.peerConnection?.iceConnectionState);
     };
 
-    // Handle incoming data channels (for answerer)
     this.peerConnection.ondatachannel = (event) => {
       const channel = event.channel;
       const label = channel.label;
@@ -202,35 +207,44 @@ export class P2PConnection {
       this.events.onDataChannel(channel, label);
     };
 
-    // Create data channels (for offerer)
     if (this.role === 'offerer') {
       this.createDataChannels();
     }
   }
 
   private createDataChannels() {
-    // Create control channel
     this.controlChannel = this.peerConnection!.createDataChannel('control', {
       ordered: true
     });
-    this.setupDataChannel(this.controlChannel, 'control');
-
-    // Create file channel
     this.fileChannel = this.peerConnection!.createDataChannel('file', {
       ordered: true
     });
-    this.setupDataChannel(this.fileChannel, 'file');
-
-    // Create text channel
     this.textChannel = this.peerConnection!.createDataChannel('text', {
       ordered: true
     });
-    this.setupDataChannel(this.textChannel, 'text');
+
+    const channels: Array<[RTCDataChannel, string]> = [
+      [this.controlChannel, 'control'],
+      [this.fileChannel, 'file'],
+      [this.textChannel, 'text']
+    ];
+    for (const [channel, label] of channels) {
+      this.setupDataChannel(channel, label);
+    }
+    // Locally-created channels do not fire `ondatachannel`; notify consumers so
+    // the offerer wires file/text handlers exactly like the answerer.
+    for (const [channel, label] of channels) {
+      this.events.onDataChannel(channel, label);
+    }
 
     console.log('[P2PConnection] Data channels created');
   }
 
   private setupDataChannel(channel: RTCDataChannel, label: string) {
+    if (label === 'file') {
+      channel.binaryType = 'arraybuffer';
+    }
+
     channel.onopen = () => {
       console.log(`[P2PConnection] Data channel '${label}' opened`);
     };
@@ -241,11 +255,13 @@ export class P2PConnection {
 
     channel.onerror = (error) => {
       console.error(`[P2PConnection] Data channel '${label}' error:`, error);
-      this.events.onError(new Error(`Data channel error: ${label}`));
+      if (channel.readyState !== 'closed') {
+        this.events.onError(new Error(`Data channel error: ${label}`));
+      }
     };
 
     channel.onmessage = (_event) => {
-      // Messages are handled by P2PFileTransfer
+      // Messages are handled by P2PFileTransfer / P2PTextShare once wired.
       console.log(`[P2PConnection] Data channel '${label}' message received`);
     };
   }

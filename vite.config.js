@@ -14,12 +14,12 @@ export default defineConfig({
     host: true,
     proxy: {
       '/ws': {
-        target: 'ws://localhost:8459',
+        target: 'ws://127.0.0.1:8459',
         ws: true,
         changeOrigin: true
       },
       '/signal': {
-        target: 'ws://localhost:8459',
+        target: 'ws://127.0.0.1:8459',
         ws: true,
         changeOrigin: true
       }

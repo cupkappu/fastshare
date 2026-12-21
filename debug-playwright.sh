@@ -21,13 +21,13 @@ echo "Waiting for server to be ready..."
 sleep 3
 
 # Check if server is running
-if ! curl -s http://localhost:5173 > /dev/null; then
+if ! curl -s http://127.0.0.1:5173 > /dev/null; then
   echo "ERROR: Server failed to start. Check /tmp/vite.log"
   kill $VITE_PID 2>/dev/null
   exit 1
 fi
 
-echo "✓ Server is ready at http://localhost:5173"
+echo "✓ Server is ready at http://127.0.0.1:5173"
 echo ""
 
 # Run Playwright tests in debug mode
