@@ -16,6 +16,7 @@ export interface P2PConnectionEvents {
 export class P2PConnection {
   private peerConnection: RTCPeerConnection | null = null;
   private remoteDeviceId: string | null = null;
+  private sessionId: string;
   private role: 'offerer' | 'answerer';
   private state: ConnectionState = 'new';
   private events: P2PConnectionEvents;
@@ -24,8 +25,14 @@ export class P2PConnection {
   private textChannel: RTCDataChannel | null = null;
   private iceCandidatesQueue: RTCIceCandidateInit[] = [];
 
-  constructor(_localDeviceId: string, role: 'offerer' | 'answerer', events: P2PConnectionEvents) {
+  constructor(
+    _localDeviceId: string,
+    role: 'offerer' | 'answerer',
+    sessionId: string,
+    events: P2PConnectionEvents
+  ) {
     this.role = role;
+    this.sessionId = sessionId;
     this.events = events;
   }
 
@@ -150,7 +157,11 @@ export class P2PConnection {
 
     this.peerConnection.onicecandidate = (event) => {
       if (event.candidate && this.remoteDeviceId) {
-        signalClient.sendIceCandidate(this.remoteDeviceId, event.candidate.toJSON());
+        signalClient.sendIceCandidate(
+          this.sessionId,
+          this.remoteDeviceId,
+          event.candidate.toJSON()
+        );
       }
     };
 
@@ -280,9 +291,10 @@ export class P2PConnection {
 }
 
 export function createP2PConnection(
-  _localDeviceId: string,
+  localDeviceId: string,
   role: 'offerer' | 'answerer',
+  sessionId: string,
   events: P2PConnectionEvents
 ): P2PConnection {
-  return new P2PConnection(_localDeviceId, role, events);
+  return new P2PConnection(localDeviceId, role, sessionId, events);
 }

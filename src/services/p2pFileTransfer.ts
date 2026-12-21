@@ -637,12 +637,18 @@ export class P2PFileTransfer {
   }
 
   close() {
-    for (const transfer of this.activeTransfers.values()) {
+    for (const [fileId, transfer] of this.activeTransfers.entries()) {
       if (transfer.completionTimer) {
         window.clearTimeout(transfer.completionTimer);
       }
       if (transfer.isSender) {
         transfer.reject(new Error('Connection closed'));
+      } else {
+        this.dispatchEvent('file-failed', {
+          transferId: fileId,
+          fileName: transfer.fileMeta.fileName,
+          error: 'Connection closed',
+        });
       }
     }
     for (const pending of this.pendingAcks.values()) {

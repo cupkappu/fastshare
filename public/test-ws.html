@@ -87,12 +87,15 @@
       
       ws.onmessage = (event) => {
         const data = JSON.parse(event.data);
-        log(`← ${data.type}: ${JSON.stringify(data.payload)}`, 'info');
-        
         if (data.type === 'short-code-generated') {
-          log(`Your short code: ${data.payload.shortCode}`, 'success');
+          log(
+            `← short-code-generated: code hidden from logs; ttlMs=${data.payload?.ttlMs}; expiresAt=${data.payload?.expiresAt}`,
+            'info'
+          );
+          return;
         }
-        
+        log(`← ${data.type}: ${JSON.stringify(data.payload)}`, 'info');
+
         if (data.type === 'device-list') {
           log(`Devices found: ${data.payload.devices?.length || 0}`, 'info');
         }
@@ -126,7 +129,7 @@
         return;
       }
       ws.send(JSON.stringify({ type, payload }));
-      log(`→ ${type}: ${JSON.stringify(payload)}`, 'info');
+      log(`→ ${type}`, 'info');
     }
     
     function register() {
@@ -142,10 +145,7 @@
     }
     
     function generateCode() {
-      send('generate-short-code', {
-        deviceId: 'test-' + Date.now(),
-        expiresIn: 600
-      });
+      send('generate-short-code', {});
     }
   </script>
 </body>
