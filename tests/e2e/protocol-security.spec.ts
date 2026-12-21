@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import net from 'node:net';
@@ -326,6 +326,10 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
   test.describe.configure({ mode: 'serial', timeout: 120000 });
 
   test.beforeAll(async () => {
+    execFileSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['run', 'build'], {
+      cwd: process.cwd(),
+      stdio: 'pipe',
+    });
     publicBackend = await startBackend({
       PUBLIC_MODE: 'true',
       TRUSTED_LAN_DISCOVERY: 'false',
