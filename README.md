@@ -47,6 +47,46 @@ npm run build
 npm run preview
 ```
 
+### Plain HTTP, trusted HTTPS, and reverse proxy
+
+The Node server serves the frontend and both WebSocket endpoints on one port (default `8459`):
+
+- `/signal` — P2P signaling WebSocket
+- `/` — relay WebSocket (the Vite dev server proxies `/ws` and `/signal` to `127.0.0.1:8459`)
+- `http://127.0.0.1:8459/` — static page and health probe
+
+Plain LAN HTTP remains supported. Browsers do not expose Web Crypto (`crypto.subtle`) to non-localhost HTTP origins; FastShare detects this, shows a non-blocking notice, and uses the locally bundled `@noble/hashes` SHA-256 implementation. Its digest is byte-for-byte identical to WebCrypto and no checksum verification is skipped. WebCrypto is preferred and used automatically on `https://` and `http://localhost`.
+
+For production, terminate TLS at a trusted reverse proxy such as Caddy and forward the same origin to the loopback HTTP backend:
+
+```caddyfile
+example.internal {
+  reverse_proxy 127.0.0.1:8459
+}
+```
+
+Caddy forwards HTTP and WebSocket upgrades for `/` and `/signal`; the frontend derives `wss://<browser-host>/signal` from its own `https://` origin, so no internal hostname or domain is hardcoded. With Nginx, keep WebSocket upgrade headers and set the forwarded headers at the trusted proxy:
+
+```nginx
+server {
+  listen 443 ssl;
+  server_name example.internal;
+  # ssl_certificate ...;
+
+  location / {
+    proxy_pass http://127.0.0.1:8459;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Host $host;
+  }
+}
+```
+
+FastShare derives external links from the browser origin and does not trust client-supplied `X-Forwarded-*` headers; any such headers must be overwritten by the trusted proxy. Keep health checks on IPv4 loopback (`http://127.0.0.1:8459/`), because the server listens on IPv4 (`0.0.0.0`) while `localhost` can resolve to `::1` in minimal containers.
+
 ## Usage
 
 ### Local File Transfer
@@ -173,7 +213,7 @@ See `specs/001-webrtc-file-share/contracts/signaling-api.md` for full API docume
 - Safari (latest)
 - Edge (latest)
 
-**Note**: HTTPS is required for production (WebRTC mandate).
+**Note**: Trusted HTTPS is recommended for production. Plain LAN HTTP remains usable with the locally bundled SHA-256 fallback; see "Plain HTTP, trusted HTTPS, and reverse proxy".
 
 ## License
 

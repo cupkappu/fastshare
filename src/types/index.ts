@@ -16,6 +16,7 @@ export interface FileTransfer {
   direction: 'incoming' | 'outgoing';
   from?: string;
   to?: string;
+  error?: string;
 }
 
 export interface Message {
