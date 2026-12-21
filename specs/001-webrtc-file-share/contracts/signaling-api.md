@@ -12,9 +12,10 @@
 - The only way to establish authorization is a server-generated, one-time
   pairing code (`crypto.randomInt`, format `XXXXXX-YY`, SHA-256 hash stored,
   never logged). Codes have an explicit short TTL (default 120 s, configurable
-  1–300 s via `PAIRING_CODE_TTL_SECONDS`), a per-code and per-connection attempt
-  cap (`PAIRING_CODE_MAX_ATTEMPTS`, default 5, clamped 1–10), sliding
-  verification window (`PAIRING_VERIFY_WINDOW_SECONDS`, default 60 s), atomic
+  1–300 s via `PAIRING_CODE_TTL_SECONDS`), a per-submitted-code failure cap
+  and per-connection sliding verify window/rate limit
+  (`PAIRING_CODE_MAX_ATTEMPTS`, default 5, clamped 1–10;
+  `PAIRING_VERIFY_WINDOW_SECONDS`, default 60 s), atomic
   single-use claim, and replay tombstone (hash only until original expiry).
   Per-submitted-code failures include wrong/unknown, expired, already-used,
   self-pair, and owner-unavailable; reaching the cap removes an active entry
@@ -306,7 +307,7 @@ subsequent chunks/ends for old transfer IDs return `NOT_PAIRED` /
 | `SHORT_CODE_INVALID` | Unknown/wrong/revoked code |
 | `SHORT_CODE_EXPIRED` | Code TTL elapsed |
 | `SHORT_CODE_USED` | Code already consumed / concurrent loser / replay |
-| `MAX_ATTEMPTS_REACHED` | Per-connection or per-submitted-code attempt limit hit |
+| `MAX_ATTEMPTS_REACHED` | Per-connection window/rate limit or per-submitted-code failure cap hit |
 | `CANNOT_PAIR_SELF` | Owner attempted to verify own code (counted failure) |
 | `ALREADY_PAIRED` | Active session exists; disconnect first |
 | `PAIRING_UNAVAILABLE` | Target unavailable/busy or session creation failed |

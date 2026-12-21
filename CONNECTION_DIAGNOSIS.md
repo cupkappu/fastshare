@@ -40,6 +40,7 @@ PORT=8460 npm run server
 - 前端按浏览器当前 origin 同源连接：HTTPS 页面使用 `wss://<当前主机>/signal`，HTTP 页面使用 `ws://<当前主机>/signal`；Relay 在开发端口 5173 使用 `/ws`，生产服务使用根路径 `/`。
 - 可信反代（Caddy/Nginx）终止 TLS 时，必须同时转发 HTTP 与 `/signal`、`/ws` 的 WebSocket Upgrade 到 `http://127.0.0.1:8459`。
 - 对公网/非可信网络部署时，外层必须保留整站访问控制（例如 Caddy + Authelia 覆盖整站，包括 `/signal` 和 `/ws`，仅受信用户），不能开放匿名公网访问。外层访问控制与应用内一次性配对码是两层独立防线：不得移除/绕过外层，也不能把 `X-Forwarded-User`、`X-Forwarded-For`、`X-Forwarded-Proto` 等代理头当作身份。FastShare 服务端不依赖 IP 或任何代理头做授权/限速。
+- 默认 `docker-compose.yml` 仅发布 `127.0.0.1:${PORT:-8459}:8459`（供上述反代使用）；隔离可信 LAN 直连需用本地 compose override 显式改为 `0.0.0.0:${PORT:-8459}:8459`，或使用按要求仅用于 LAN 实验的 `docker-compose.test-p2p.yml`。WS Upgrade（包括显式 trusted LAN 模式）不校验 Origin，是已知限制。
 
 ### 5. 非安全 HTTP 上下文
 
