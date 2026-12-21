@@ -10,8 +10,9 @@ server-issued, short-lived, single-use code.
 - **Public mode by default**: no device discovery, registration broadcasts, or
   client-list events; strangers cannot learn device names/IDs or interact by ID.
 - **One-time pairing codes**: `crypto.randomInt` on the server, stored hashed,
-  never logged, explicit short TTL (default 120 s), attempt limits, atomic
-  single-use claim, replay protection.
+  never logged, explicit short TTL (default 120 s), per-submitted-code failure
+  cap plus per-connection sliding verify window, atomic single-use claim,
+  replay protection.
 - **Connection-bound sessions**: the server binds both actual WebSocket
   connections, validates both parties' session membership on every signaling
   and relay message, and rejects forged sources/targets/sessions.
@@ -26,8 +27,9 @@ server-issued, short-lived, single-use code.
   frontend closes old RTC peer connections/data channels and discards partial
   transfers; reconnecting requires a fresh one-time code.
 - **Explicit trusted LAN discovery**: legacy discovery/list/broadcast behavior is
-  retained only when `TRUSTED_LAN_DISCOVERY=true` is configured deliberately.
-  LAN pairing still creates a server-authoritative session.
+  retained only when both `PUBLIC_MODE=false` and `TRUSTED_LAN_DISCOVERY=true`
+  are configured deliberately. LAN pairing still creates a server-authoritative
+  session.
 - **No IP/proxy-header trust**: identity, authorization, and rate limits never
   use socket IPs, `X-Forwarded-*`, or client-supplied `from`/`to` routing.
 
@@ -66,7 +68,9 @@ npm test
 ## Configuration
 
 All configuration is server-side environment variables. Copy `.env.example` or
-set them in `docker-compose.yml`. Defaults are fail-closed for public use.
+set them in `docker-compose.yml` (which loopback-binds `127.0.0.1:${PORT:-8459}:8459`
+by default, intended behind the reverse proxy). Defaults are fail-closed for
+public use.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -160,6 +164,15 @@ FastShare ignores client-supplied `X-Forwarded-*` headers for identity/routing.
 Keep health checks on IPv4 loopback (`http://127.0.0.1:8459/`), because the
 server listens on IPv4 (`0.0.0.0`) while `localhost` can resolve to `::1` in
 minimal containers.
+
+`docker-compose.yml` publishes the service on `127.0.0.1:${PORT:-8459}:8459`
+only; keep Caddy/Authelia (or equivalent) as the public entrypoint for all
+paths. For an isolated trusted-LAN direct-connect lab, explicitly replace the
+published port with `0.0.0.0:${PORT:-8459}:8459` in a local compose override
+(never in the default production file), or use
+`docker-compose.test-p2p.yml`, which deliberately binds all interfaces for the
+documented LAN lab flow. Do not enable trusted-LAN discovery or direct LAN
+binding on an untrusted network.
 
 ## Usage
 
@@ -256,9 +269,11 @@ and error codes.
 - **Cleanup**: `peer-disconnect`, socket close, and frontend transport failure
   clear both session bindings, active codes, relay transfer maps, and close old
   RTC/channels/text/file state. In-progress incoming and outgoing transfers are
-  transitioned to a visible `Error` state (`Connection closed` for P2P,
-  `Session closed` for Relay), so no item remains `transferring`/percentage
-  after disconnect or mode switch.
+  transitioned to a visible `Error` state: P2P may show `File channel closed`
+  (channel closed during send/drain) or `Connection closed` (transfer teardown)
+  depending on which error surfaces first mid-send, while Relay shows
+  `Session closed`. No item remains `transferring`/percentage after disconnect
+  or mode switch.
 - **No IP/proxy dependency**: no `remoteAddress`, `X-Forwarded-*`, or proxy
   header is used for auth or rate limits.
 - **No code logging**: server and client log only message/event types, never
@@ -268,6 +283,13 @@ and error codes.
 
 Use only isolated local/synthetic data and a private lab. Do not use production
 systems, real domains, or devices belonging to others. Do not merge/deploy.
+Validate the current PR head (`git rev-parse HEAD` on
+`feat/public-mode-pairing-security`); record that SHA with evidence and confirm
+it matches the latest PR/CI run documented in `SECURITY_REPORT.md`. Known
+limitations to keep in scope while accepting: per-submitted-code failure
+counting plus a per-connection sliding verify window (not per-IP banning),
+WebSocket Origin is not validated in LAN discovery mode, and the default
+production compose file publishes only on `127.0.0.1` behind the reverse proxy.
 
 Prerequisites: three clean browser profiles/devices A, B, and observer C (or
 three local browser contexts) pointed at a locally started FastShare server built
@@ -304,7 +326,8 @@ a local temp file for the no-code-log check.
      `MAX_ATTEMPTS_REACHED` and invalidates/burns that code.
 3. **Paired transfers (P2P and Relay)**
    - Pair A and B via the code in P2P mode; confirm both show connected status and
-     remote IDs match each other's localStorage device IDs; C remains
+     remote IDs match the server-issued IDs returned in each side's registration
+     ack (persisted in localStorage only for display); C remains
      disconnected with empty lists.
    - Exchange bidirectional text and an inline pasted image; confirm remote
      images have identical data URLs/rendered dimensions.
@@ -323,8 +346,10 @@ a local temp file for the no-code-log check.
    - Click Disconnect on A in P2P and Relay mode; confirm both sides show
      Disconnected, old RTC peer connections/data channels report closed, old
      codes are consumed/invalid, and partial transfers disappear/fail visibly.
-     Partial in-progress transfers on both sides must switch to `Error` (no
-     item may remain at a transferring percentage after disconnect).
+     Partial in-progress transfers on both sides must switch to `Error` (P2P
+     text can be `File channel closed` or `Connection closed` depending on the
+     mid-send race; Relay is `Session closed`) and no item may remain at a
+     transferring percentage after disconnect.
    - Reconnect with a fresh code; confirm the old session is rejected
      (`NOT_PAIRED` or `FORBIDDEN_SESSION`), new text/file transfer works, and the
      old RTC was closed before the new one opened.
@@ -332,17 +357,21 @@ a local temp file for the no-code-log check.
    - On a separate isolated server set `PUBLIC_MODE=false
      TRUSTED_LAN_DISCOVERY=true`; confirm lists/broadcasts appear only on that
      server, clicking a discovered device creates a server session, and forged
-     source/messages are still rejected. Verify default public server rejects
+     source/messages are still rejected.
    - Confirm `PUBLIC_MODE=true`/unset + `TRUSTED_LAN_DISCOVERY=true` refuses to
      start; `PUBLIC_MODE=false` alone stays public; only both explicit flags
-     enable LAN discovery. Verify default public server rejects `lan-connect`
-     with `DISCOVERY_DISABLED`. Note: WebSocket Origin headers are not used for
-     trust; keep LAN discovery isolated and rely on outer access control.
+     enable LAN discovery. Verify the default public server rejects `lan-connect`
+     with `DISCOVERY_DISABLED`.
+   - Known limitation: WebSocket upgrades do not validate an Origin allowlist in
+     either public or LAN mode; keep trusted-LAN discovery on isolated networks
+     and rely on outer access control/TLS rather than Origin headers.
 7. **Proxy / HTTP regression**
-   - Serve the backend behind a local trusted TLS proxy (Caddy/Nginx) that
-     terminates TLS and forwards `/` and `/signal` upgrades (plus whole-origin
-     auth in real deployments); confirm the browser derives `wss://` and completes
-     pairing/transfer.
+   - Confirm the default `docker-compose.yml` publishes only
+     `127.0.0.1:${PORT:-8459}:8459` (LAN direct access requires an explicit
+     isolated override as documented above). Serve the backend behind a local
+     trusted TLS proxy (Caddy/Nginx) that terminates TLS and forwards `/` and
+     `/signal` upgrades (plus whole-origin auth in real deployments); confirm the
+     browser derives `wss://` and completes pairing/transfer.
    - Confirm spoofed `X-Forwarded-Host`/`X-Forwarded-Proto` request headers do not
      alter the app or identity, and LAN HTTP still works with local SHA-256
      fallback (non-secure context notice shown, WebCrypto used on localhost/HTTPS).
@@ -402,14 +431,19 @@ with the bundled SHA-256 fallback.
   access control remains required for remote deployments.
 - WebRTC connectivity still depends on the network's ICE/STUN path; no TURN
   infrastructure is added here.
-- WebSocket upgrades do not currently enforce an Origin allowlist; browser
-  cross-origin protections plus unguessable one-time codes/session auth and
-  outer reverse-proxy authentication are relied on. Trusted LAN discovery must
-  only be enabled on isolated trusted networks; add proxy/network origin
-  enforcement there if needed.
-- Rate limiting is per-connection/code (not IP-based, by design), so an attacker
-  able to open many connections gets separate attempt windows; short single-use
-  code TTL and entropy bound guessing, while edge access control limits abuse.
+- Known limitation: WebSocket upgrades do not enforce an Origin allowlist
+  (including trusted-LAN discovery mode); browser cross-origin protections plus
+  unguessable one-time codes/session auth and outer reverse-proxy
+  authentication are relied on. Trusted LAN discovery must only be enabled on
+  isolated trusted networks; add proxy/network origin enforcement there if
+  needed.
+- Rate limiting combines per-submitted-code failure counting (wrong/unknown,
+  expired, already-used, self-pair, owner-unavailable; reaching the cap burns
+  that submitted hash) with a per-connection sliding verify window; there is no
+  IP-based banning by design, so an attacker opening many connections gets
+  separate windows and distinct wrong guesses hash to distinct counters. Short
+  single-use code TTL and entropy bound guessing, while edge access control
+  limits abuse.
 
 ## License
 

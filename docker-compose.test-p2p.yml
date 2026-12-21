@@ -8,7 +8,10 @@
 #      For trusted-LAN discovery smoke testing ONLY, opt in explicitly with
 #      BOTH flags (PUBLIC_MODE=true + discovery=true is a fail-closed conflict):
 #        PUBLIC_MODE=false TRUSTED_LAN_DISCOVERY=true docker compose -f docker-compose.test-p2p.yml up -d
-#      Never enable LAN discovery on an untrusted/public network.
+#      Never enable LAN discovery on an untrusted/public network. This test
+#      compose publishes 8459 on all interfaces deliberately for the isolated
+#      trusted-LAN lab flow; do not expose it publicly (production uses the
+#      loopback-bound docker-compose.yml behind Caddy/Authelia).
 
 services:
   fastshare-server:
@@ -23,6 +26,8 @@ services:
       - TRUSTED_LAN_DISCOVERY=${TRUSTED_LAN_DISCOVERY:-false}
       - PAIRING_CODE_TTL_SECONDS=${PAIRING_CODE_TTL_SECONDS:-120}
       - PAIRING_CODE_MAX_ATTEMPTS=${PAIRING_CODE_MAX_ATTEMPTS:-5}
+      - RELAY_TRANSFER_IDLE_TTL_SECONDS=${RELAY_TRANSFER_IDLE_TTL_SECONDS:-300}
+      - TRANSFER_PRUNE_INTERVAL_MS=${TRANSFER_PRUNE_INTERVAL_MS:-2000}
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8459/"]
       interval: 10s
