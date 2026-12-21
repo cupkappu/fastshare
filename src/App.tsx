@@ -6,31 +6,52 @@ import { FileSelector } from './components/FileSelector';
 import { TransferProgress } from './components/TransferProgress';
 import { ConnectionStatus } from './components/ConnectionStatus';
 import { SharedTextBox } from './components/SharedTextBox';
+import { PairingPanel } from './components/PairingPanel';
 import { fileTransferService } from './services/fileTransfer';
 import { detectCryptoCapabilities } from './utils/sha256';
 import { FileTransfer, TransferMode } from './types';
 
 export default function App() {
-  const { connected, clientId, clientName, clients, error, refreshClients, selectClient: selectRelayClient, sendText: sendRelayText } = useWebSocket();
+  const {
+    connected: relaySocketConnected,
+    pairedPeer: relayPeer,
+    clients: relayClients,
+    error: relayError,
+    shortCode: relayShortCode,
+    shortCodeExpiry: relayShortCodeExpiry,
+    publicMode: relayPublicMode,
+    discoveryEnabled: relayDiscoveryEnabled,
+    pairingConfig: relayPairingConfig,
+    refreshClients,
+    pairWithDiscovered: pairRelayWithDiscovered,
+    connectWithCode: relayConnectWithCode,
+    generateShortCode: relayGenerateShortCode,
+    revokeShortCode: relayRevokeShortCode,
+    unpair: relayUnpair,
+    sendText: sendRelayText,
+  } = useWebSocket();
+
   const {
     isConnected: p2pConnected,
     isConnecting: p2pConnecting,
     remoteDevice,
     discoveredDevices,
-    shortCode,
-    shortCodeExpiry,
+    shortCode: p2pShortCode,
+    shortCodeExpiry: p2pShortCodeExpiry,
     error: p2pError,
-    connect,
-    connectWithCode,
+    publicMode: p2pPublicMode,
+    discoveryEnabled: p2pDiscoveryEnabled,
+    pairingConfig: p2pPairingConfig,
+    connect: connectP2PDevice,
+    connectWithCode: p2pConnectWithCode,
     disconnect: p2pDisconnect,
     sendFile: p2pSendFile,
     sendText,
-    generateShortCode,
-    revokeShortCode,
-    refreshDevices
+    generateShortCode: p2pGenerateShortCode,
+    revokeShortCode: p2pRevokeShortCode,
+    refreshDevices,
   } = useP2P();
 
-  const [selectedClientId, setSelectedClientId] = useState<string | null>(null);
   const [transfers, setTransfers] = useState<FileTransfer[]>([]);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [mode, setMode] = useState<TransferMode>('relay');
@@ -39,19 +60,17 @@ export default function App() {
 
   const cryptoCapabilities = detectCryptoCapabilities();
 
-  // Update relay remote client when selection changes
-  useEffect(() => {
-    if (mode === 'relay' && selectedClientId) {
-      selectRelayClient(selectedClientId);
-    }
-  }, [selectedClientId, mode, selectRelayClient]);
+  const relayConnected = relaySocketConnected && !!relayPeer;
+  const modePublicMode = mode === 'relay' ? relayPublicMode : p2pPublicMode;
+  const modeDiscoveryEnabled = mode === 'relay' ? relayDiscoveryEnabled : p2pDiscoveryEnabled;
+  const modePairingConfig = mode === 'relay' ? relayPairingConfig : p2pPairingConfig;
 
   useEffect(() => {
     const handleFileIncoming = ((event: CustomEvent) => {
-      const { transferId, fromName, fileName, fileSize, fileType: incomingFileType, mimeType } = event.detail;
+      const { transferId, fromName, fileName, fileSize, fileType: incomingFileType, mimeType } =
+        event.detail;
       setTransfers((prev) => {
-        // Deduplicate - skip if already exists
-        if (prev.some(t => t.transferId === transferId)) {
+        if (prev.some((t) => t.transferId === transferId)) {
           console.log('[App] Ignoring duplicate file-incoming for:', transferId);
           return prev;
         }
@@ -65,8 +84,8 @@ export default function App() {
             progress: 0,
             status: 'transferring',
             direction: 'incoming',
-            from: fromName
-          }
+            from: fromName,
+          },
         ];
       });
     }) as EventListener;
@@ -74,9 +93,7 @@ export default function App() {
     const handleFileProgress = ((event: CustomEvent) => {
       const { transferId, progress } = event.detail;
       setTransfers((prev) =>
-        prev.map((t) =>
-          t.transferId === transferId ? { ...t, progress } : t
-        )
+        prev.map((t) => (t.transferId === transferId ? { ...t, progress } : t))
       );
     }) as EventListener;
 
@@ -84,11 +101,12 @@ export default function App() {
       const { transferId, blob, fileName } = event.detail;
       setTransfers((prev) =>
         prev.map((t) =>
-          t.transferId === transferId ? { ...t, status: 'complete', progress: 1, error: undefined } : t
+          t.transferId === transferId
+            ? { ...t, status: 'complete', progress: 1, error: undefined }
+            : t
         )
       );
 
-      // Auto-download the file
       if (blob) {
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -135,52 +153,15 @@ export default function App() {
     };
   }, [sendText, sendRelayText, mode]);
 
-  const handleRelayFileSelect = useCallback((file: File) => {
-    if (!selectedClientId) {
-      alert('请先选择一个设备');
-      return;
-    }
-    setSelectedFile(file);
-
-    const transferId = `transfer-${Date.now()}`;
-    setTransfers((prev) => [
-      ...prev,
-      {
-        transferId,
-        fileName: file.name,
-        fileSize: file.size,
-        fileType: file.type,
-        progress: 0,
-        status: 'transferring',
-        direction: 'outgoing',
-        to: selectedClientId
+  const handleRelayFileSelect = useCallback(
+    (file: File) => {
+      if (!relayPeer) {
+        alert('请先通过一次性配对码连接设备');
+        return;
       }
-    ]);
+      setSelectedFile(file);
 
-    fileTransferService.sendFile(selectedClientId, file)
-      .then(() => {
-        setTransfers((prev) =>
-          prev.map((t) =>
-            t.transferId === transferId ? { ...t, status: 'complete', progress: 1 } : t
-          )
-        );
-      })
-      .catch((err) => {
-        setTransfers((prev) =>
-          prev.map((t) =>
-            t.transferId === transferId
-              ? { ...t, status: 'error', error: err instanceof Error ? err.message : 'Transfer failed' }
-              : t
-          )
-        );
-      });
-
-    setSelectedFile(null);
-  }, [selectedClientId]);
-
-  const handleP2PFileSelect = useCallback(async (file: File) => {
-    const transferId = `transfer-${Date.now()}`;
-    try {
+      const transferId = `transfer-${Date.now()}`;
       setTransfers((prev) => [
         ...prev,
         {
@@ -191,65 +172,147 @@ export default function App() {
           progress: 0,
           status: 'transferring',
           direction: 'outgoing',
-          to: remoteDevice?.deviceId
-        }
+          to: relayPeer.deviceId,
+        },
       ]);
 
-      await p2pSendFile(file);
-      setTransfers((prev) =>
-        prev.map((t) =>
-          t.transferId === transferId ? { ...t, status: 'complete', progress: 1 } : t
-        )
-      );
-    } catch (err) {
-      setTransfers((prev) =>
-        prev.map((t) =>
-          t.transferId === transferId
-            ? { ...t, status: 'error', error: err instanceof Error ? err.message : 'Transfer failed' }
-            : t
-        )
-      );
-    }
-  }, [p2pSendFile, remoteDevice]);
+      fileTransferService
+        .sendFile(relayPeer.deviceId, file)
+        .then(() => {
+          setTransfers((prev) =>
+            prev.map((t) =>
+              t.transferId === transferId ? { ...t, status: 'complete', progress: 1 } : t
+            )
+          );
+        })
+        .catch((err) => {
+          setTransfers((prev) =>
+            prev.map((t) =>
+              t.transferId === transferId
+                ? {
+                    ...t,
+                    status: 'error',
+                    error: err instanceof Error ? err.message : 'Transfer failed',
+                  }
+                : t
+            )
+          );
+        });
 
-  const handleFileSelect = useCallback((file: File) => {
-    if (mode === 'relay') {
-      handleRelayFileSelect(file);
-    } else {
-      handleP2PFileSelect(file);
-    }
-  }, [mode, handleRelayFileSelect, handleP2PFileSelect]);
+      setSelectedFile(null);
+    },
+    [relayPeer]
+  );
+
+  const handleP2PFileSelect = useCallback(
+    async (file: File) => {
+      const transferId = `transfer-${Date.now()}`;
+      try {
+        setTransfers((prev) => [
+          ...prev,
+          {
+            transferId,
+            fileName: file.name,
+            fileSize: file.size,
+            fileType: file.type,
+            progress: 0,
+            status: 'transferring',
+            direction: 'outgoing',
+            to: remoteDevice?.deviceId,
+          },
+        ]);
+
+        await p2pSendFile(file);
+        setTransfers((prev) =>
+          prev.map((t) =>
+            t.transferId === transferId ? { ...t, status: 'complete', progress: 1 } : t
+          )
+        );
+      } catch (err) {
+        setTransfers((prev) =>
+          prev.map((t) =>
+            t.transferId === transferId
+              ? {
+                  ...t,
+                  status: 'error',
+                  error: err instanceof Error ? err.message : 'Transfer failed',
+                }
+              : t
+          )
+        );
+      }
+    },
+    [p2pSendFile, remoteDevice]
+  );
+
+  const handleFileSelect = useCallback(
+    (file: File) => {
+      if (mode === 'relay') {
+        handleRelayFileSelect(file);
+      } else {
+        handleP2PFileSelect(file);
+      }
+    },
+    [mode, handleRelayFileSelect, handleP2PFileSelect]
+  );
 
   const handleGenerateCode = async () => {
     try {
-      await generateShortCode();
+      if (mode === 'relay') {
+        await relayGenerateShortCode();
+      } else {
+        await p2pGenerateShortCode();
+      }
     } catch (err) {
       console.error('Failed to generate short code:', err);
     }
   };
 
-  const handleConnectWithCode = async () => {
-    if (shortCodeInput.trim()) {
-      await connectWithCode(shortCodeInput.trim());
-      setShortCodeInput('');
-      setShowShortCodeModal(false);
+  const handleRevokeCode = () => {
+    if (mode === 'relay') {
+      relayRevokeShortCode();
+    } else {
+      p2pRevokeShortCode();
     }
+  };
+
+  const handleConnectWithCode = async () => {
+    const code = shortCodeInput.trim();
+    if (!code) {
+      return;
+    }
+    if (mode === 'relay') {
+      await relayConnectWithCode(code);
+    } else {
+      await p2pConnectWithCode(code);
+    }
+    setShortCodeInput('');
+    setShowShortCodeModal(false);
   };
 
   const handleModeSwitch = (newMode: TransferMode) => {
-    if (newMode === 'p2p') {
-      refreshDevices();
+    if (newMode === mode) {
+      return;
+    }
+    if (mode === 'relay') {
+      relayUnpair();
     } else {
       p2pDisconnect();
-      // Clear P2P text when switching away
-      setSelectedClientId(null);
     }
     setMode(newMode);
+    if (newMode === 'p2p') {
+      refreshDevices();
+    } else if (relayDiscoveryEnabled) {
+      refreshClients();
+    }
   };
 
-  const currentError = mode === 'relay' ? error : p2pError;
-  const currentConnected = mode === 'relay' ? (connected && !!selectedClientId) : p2pConnected;
-  const currentConnecting = mode === 'p2p' ? p2pConnecting : false;
+  const currentError = mode === 'relay' ? relayError : p2pError;
+  const currentConnected = mode === 'relay' ? relayConnected : p2pConnected;
+  const currentConnecting = mode === 'relay' ? false : p2pConnecting;
+  const currentShortCode = mode === 'relay' ? relayShortCode : p2pShortCode;
+  const currentShortCodeExpiry =
+    mode === 'relay' ? relayShortCodeExpiry : p2pShortCodeExpiry;
 
   const showContextNotice = !cryptoCapabilities.isSecureContext || !cryptoCapabilities.hasWebCrypto;
   const contextNotice = !cryptoCapabilities.isSecureContext
@@ -262,11 +325,35 @@ export default function App() {
       ? '当前浏览器未提供 Web Crypto (crypto.subtle)：文件校验将使用本地打包的 SHA-256 实现，传输功能保持可用。'
       : '';
 
+  const pairingNotice = modeDiscoveryEnabled
+    ? '可信 LAN 发现已由服务端显式启用（TRUSTED_LAN_DISCOVERY）：仅用于可信局域网；所有会话仍由服务端授权。'
+    : `公网模式（默认）：不注册广播、不列出设备，不能凭 ID 交互；仅通过服务端一次性配对码连接。配对码有效期 ${Math.max(
+        1,
+        Math.round(modePairingConfig.codeTtlMs / 1000)
+      )} 秒，最多 ${modePairingConfig.maxAttempts} 次尝试。`;
+
+  const pairingPanel = (
+    <PairingPanel
+      shortCode={currentShortCode}
+      expiresAt={currentShortCodeExpiry}
+      codeTtlMs={modePairingConfig.codeTtlMs}
+      maxAttempts={modePairingConfig.maxAttempts}
+      onGenerate={handleGenerateCode}
+      onRevoke={handleRevokeCode}
+      onEnterCode={() => setShowShortCodeModal(true)}
+    />
+  );
+
   return (
     <div
       className="app"
+      data-mode={mode}
       data-secure-context={cryptoCapabilities.isSecureContext ? 'true' : 'false'}
       data-sha256-provider={cryptoCapabilities.sha256Provider}
+      data-public-mode={String(modePublicMode)}
+      data-discovery-enabled={String(modeDiscoveryEnabled)}
+      data-pairing-ttl-ms={String(modePairingConfig.codeTtlMs)}
+      data-pairing-max-attempts={String(modePairingConfig.maxAttempts)}
     >
       <header className="app-header">
         <h1>FastShare</h1>
@@ -287,45 +374,86 @@ export default function App() {
         <ConnectionStatus
           connected={currentConnected}
           connecting={currentConnecting}
-          clientId={mode === 'relay' ? clientId : remoteDevice?.deviceId || null}
-          clientName={mode === 'relay' ? clientName : remoteDevice?.displayName || null}
+          clientId={
+            mode === 'relay' ? (relayPeer?.deviceId ?? null) : (remoteDevice?.deviceId ?? null)
+          }
+          clientName={
+            mode === 'relay'
+              ? (relayPeer?.displayName ?? null)
+              : (remoteDevice?.displayName ?? null)
+          }
         />
       </header>
 
       {currentError && <div className="error-message">{currentError}</div>}
 
       {showContextNotice && (
-        <div className="context-notice" role="status">{contextNotice}</div>
+        <div className="context-notice" role="status">
+          {contextNotice}
+        </div>
       )}
+
+      <div
+        className={`mode-notice ${modeDiscoveryEnabled ? 'mode-notice--lan' : 'mode-notice--public'}`}
+        role="status"
+        data-public-mode={String(modePublicMode)}
+        data-discovery-enabled={String(modeDiscoveryEnabled)}
+      >
+        {pairingNotice}
+      </div>
 
       <main className="app-main">
         <section className="device-section">
           {mode === 'relay' ? (
-            <DeviceList
-              clients={clients}
-              selectedClientId={selectedClientId}
-              onSelectClient={(id) => {
-                setSelectedClientId(id);
-                selectRelayClient(id);
-              }}
-              onRefresh={refreshClients}
-            />
+            <div className="relay-device-section">
+              <DeviceList
+                clients={relayClients}
+                selectedClientId={relayPeer?.deviceId ?? null}
+                onSelectClient={(id) => {
+                  void pairRelayWithDiscovered(id);
+                }}
+                onRefresh={refreshClients}
+              />
+              {relayPeer ? (
+                <div className="connected-device">
+                  <p>
+                    Connected to: <strong>{relayPeer.displayName}</strong>
+                  </p>
+                  <button onClick={relayUnpair} className="disconnect-btn">
+                    Disconnect
+                  </button>
+                </div>
+              ) : (
+                pairingPanel
+              )}
+            </div>
           ) : (
             <div className="p2p-device-section">
               <div className="p2p-header">
-                <h3>Online Devices ({discoveredDevices.length})</h3>
-                <button onClick={refreshDevices} className="refresh-btn">Refresh</button>
+                <h3>Online Devices ({p2pDiscoveryEnabled ? discoveredDevices.length : 0})</h3>
+                <button onClick={refreshDevices} className="refresh-btn">
+                  Refresh
+                </button>
               </div>
 
               {p2pConnected ? (
                 <div className="connected-device">
-                  <p>Connected to: <strong>{remoteDevice?.displayName}</strong></p>
-                  <button onClick={p2pDisconnect} className="disconnect-btn">Disconnect</button>
+                  <p>
+                    Connected to: <strong>{remoteDevice?.displayName}</strong>
+                  </p>
+                  <button onClick={p2pDisconnect} className="disconnect-btn">
+                    Disconnect
+                  </button>
                 </div>
               ) : (
                 <>
                   <div className="p2p-devices">
-                    {discoveredDevices.length === 0 ? (
+                    {!p2pDiscoveryEnabled ? (
+                      <p className="no-devices public-discovery-note">
+                        Public mode: device discovery and broadcasts are disabled. Pair with a
+                        one-time code.
+                      </p>
+                    ) : discoveredDevices.length === 0 ? (
                       <p className="no-devices">No other devices found</p>
                     ) : (
                       <ul className="device-items">
@@ -334,7 +462,7 @@ export default function App() {
                             key={device.deviceId}
                             data-device-id={device.deviceId}
                             className="device-item"
-                            onClick={() => connect(device.deviceId)}
+                            onClick={() => connectP2PDevice(device.deviceId)}
                           >
                             <span className="device-name">{device.displayName}</span>
                             <span className="device-status">{device.status}</span>
@@ -343,33 +471,10 @@ export default function App() {
                       </ul>
                     )}
                   </div>
-
-                  <div className="short-code-section">
-                    <h4>Connect with Short Code</h4>
-                    <div className="short-code-actions">
-                      {shortCode ? (
-                        <div className="short-code-display">
-                          <p>Your code: <strong>{shortCode}</strong></p>
-                          {shortCodeExpiry && (
-                            <p className="expires">
-                              Expires in: {Math.max(0, Math.floor((shortCodeExpiry - Date.now()) / 60000))} min
-                            </p>
-                          )}
-                          <button onClick={revokeShortCode} className="revoke-btn">Revoke</button>
-                        </div>
-                      ) : (
-                        <button onClick={handleGenerateCode} className="generate-btn">
-                          Generate Short Code
-                        </button>
-                      )}
-                      <button
-                        onClick={() => setShowShortCodeModal(true)}
-                        className="enter-code-btn"
-                      >
-                        Enter Code
-                      </button>
-                    </div>
-                  </div>
+                  {remoteDevice && p2pConnecting && (
+                    <p className="connecting-note">Establishing encrypted P2P channel…</p>
+                  )}
+                  {pairingPanel}
                 </>
               )}
             </div>
@@ -380,11 +485,9 @@ export default function App() {
           <h3>Send File</h3>
           <FileSelector
             onFileSelect={handleFileSelect}
-            disabled={(mode === 'relay' && !selectedClientId) || (mode === 'p2p' && !p2pConnected) || !currentConnected}
+            disabled={!currentConnected}
           />
-          {selectedFile && (
-            <p className="selected-file">Selected: {selectedFile.name}</p>
-          )}
+          {selectedFile && <p className="selected-file">Selected: {selectedFile.name}</p>}
         </section>
 
         <section className="progress-section">
@@ -408,8 +511,12 @@ export default function App() {
               className="short-code-input"
             />
             <div className="modal-actions">
-              <button onClick={handleConnectWithCode} className="connect-btn">Connect</button>
-              <button onClick={() => setShowShortCodeModal(false)} className="cancel-btn">Cancel</button>
+              <button onClick={handleConnectWithCode} className="connect-btn">
+                Connect
+              </button>
+              <button onClick={() => setShowShortCodeModal(false)} className="cancel-btn">
+                Cancel
+              </button>
             </div>
           </div>
         </div>

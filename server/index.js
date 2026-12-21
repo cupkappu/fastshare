@@ -1,18 +1,41 @@
 /**
- * Centralized File Transfer Server for FastShare
- * Serves static files and handles WebSocket on the same port
+ * FastShare server: static files, P2P signaling (/signal), and relay (/ws, /).
+ *
+ * Security posture (public mode is the default):
+ * - Connections are bound to server-generated identities; client-supplied IDs
+ *   are display metadata only and are never used for routing or authorization.
+ * - Pairing happens exclusively through server-generated, cryptographically
+ *   random, one-time codes with a short TTL, attempt limits, and atomic claim.
+ * - Every signaling and relay message is authorized against the paired session
+ *   on both sides. Forged payload sources/targets are rejected.
+ * - Discovery, device broadcasts, and device-list responses are disabled unless
+ *   TRUSTED_LAN_DISCOVERY=true is explicitly configured by the operator.
+ * - No IP address or proxy header is used for identity, authorization, or
+ *   rate limiting. Short codes are never logged or persisted.
  */
-
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer } from 'http';
 import { readFile } from 'fs/promises';
-import { join, extname } from 'path';
+import { join, extname, resolve, sep } from 'path';
 import { fileURLToPath } from 'url';
+import crypto from 'crypto';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const PORT = process.env.PORT || 8459;
 const HOST = process.env.HOST || '0.0.0.0';
 const DIST_DIR = join(__dirname, '..', 'dist');
+const MAX_WS_PAYLOAD = 2 * 1024 * 1024;
+const MAX_RELAY_FILE_SIZE = 512 * 1024 * 1024;
+const MAX_RELAY_CHUNK_BASE64 = 200 * 1024;
+const MAX_RELAY_CHUNK_BYTES = 128 * 1024;
+const MAX_RELAY_TEXT_BYTES = 1_500_000;
+const TRANSFER_IDLE_TTL_MS = 5 * 60 * 1000;
+const MAX_TRANSFERS_PER_SESSION = 16;
+const CODE_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+const CODE_PATTERN = /^[A-Z2-7]{6}-[A-Z2-7]{2}$/;
+const DEVICE_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+const TRANSFER_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/i;
 
 const MIME_TYPES = {
   '.html': 'text/html',
@@ -28,72 +51,227 @@ const MIME_TYPES = {
 const logger = {
   info: (msg, data) => console.log(`[INFO] ${new Date().toISOString()} ${msg}`, data || ''),
   warn: (msg, data) => console.warn(`[WARN] ${msg}`, data || ''),
-  error: (msg, data) => console.error(`[ERROR] ${msg}`, data || '')
+  error: (msg, data) => console.error(`[ERROR] ${msg}`, data || ''),
 };
 
-class FileTransferServer {
-  constructor() {
-    this.server = createServer((req, res) => this.handleHttp(req, res));
-    this.wss = new WebSocketServer({ noServer: true });
-    this.clients = new Map();
-    this.pendingFiles = new Map();
-    this.p2pClients = new Map(); // P2P mode devices
-    this.shortCodes = new Map(); // Short code storage
+function parseBoolean(value, fallback) {
+  if (value === undefined || value === null || value === '') {
+    return fallback;
+  }
+  const normalized = String(value).trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(normalized)) {
+    return true;
+  }
+  if (['0', 'false', 'no', 'off'].includes(normalized)) {
+    return false;
+  }
+  return fallback;
+}
 
-    // Handle HTTP upgrades manually
+function parseBoundedInt(value, fallback, min, max) {
+  const parsed = Number.parseInt(String(value ?? ''), 10);
+  if (!Number.isFinite(parsed)) {
+    return fallback;
+  }
+  return Math.min(max, Math.max(min, parsed));
+}
+
+export function loadConfig(env = process.env) {
+  const trustedLanRequested = parseBoolean(env.TRUSTED_LAN_DISCOVERY, false);
+  const publicModeRequested = parseBoolean(env.PUBLIC_MODE, true);
+  // Fail closed: LAN discovery is enabled only by the explicit trusted flag.
+  // PUBLIC_MODE=false alone never enables discovery.
+  const discoveryEnabled = trustedLanRequested;
+  const publicMode = !discoveryEnabled;
+  const pairingTtlSeconds = parseBoundedInt(env.PAIRING_CODE_TTL_SECONDS, 120, 1, 300);
+  const maxAttempts = parseBoundedInt(env.PAIRING_CODE_MAX_ATTEMPTS, 5, 1, 10);
+  const verifyWindowSeconds = parseBoundedInt(env.PAIRING_VERIFY_WINDOW_SECONDS, 60, 10, 600);
+  return {
+    publicMode,
+    discoveryEnabled,
+    publicModeRequested,
+    pairing: {
+      codeTtlMs: pairingTtlSeconds * 1000,
+      maxAttempts,
+      verifyWindowMs: verifyWindowSeconds * 1000,
+    },
+  };
+}
+
+function sha256Hex(value) {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function generateShortCodeValue() {
+  let data = '';
+  for (let i = 0; i < 6; i += 1) {
+    data += CODE_ALPHABET[crypto.randomInt(0, CODE_ALPHABET.length)];
+  }
+  return `${data}-${shortCodeChecksum(data)}`;
+}
+
+function shortCodeChecksum(data) {
+  let sum = 0;
+  for (let i = 0; i < data.length; i += 1) {
+    sum += data.charCodeAt(i);
+  }
+  return `${CODE_ALPHABET[sum % 26]}${CODE_ALPHABET[(sum * 3) % 26]}`;
+}
+
+function normalizeShortCode(raw) {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  let code = raw.trim().toUpperCase();
+  if (/^[A-Z2-7]{8}$/.test(code)) {
+    code = `${code.slice(0, 6)}-${code.slice(6)}`;
+  }
+  if (!CODE_PATTERN.test(code)) {
+    return null;
+  }
+  if (shortCodeChecksum(code.slice(0, 6)) !== code.slice(7)) {
+    return null;
+  }
+  return code;
+}
+
+function sanitizeDisplayName(value) {
+  if (typeof value !== 'string') {
+    return 'Unknown Device';
+  }
+  const cleaned = value
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 64);
+  return cleaned || 'Unknown Device';
+}
+
+function sanitizeFileName(value) {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const cleaned = value.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  if (!cleaned || cleaned.length > 255) {
+    return null;
+  }
+  return cleaned;
+}
+
+function isPlainObject(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isValidBase64Chunk(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_RELAY_CHUNK_BASE64) {
+    return false;
+  }
+  if (value.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) {
+    return false;
+  }
+  return true;
+}
+
+export class FileTransferServer {
+  constructor(options = {}) {
+    this.config = options.config || loadConfig();
+    this.publicMode = this.config.publicMode;
+    this.discoveryEnabled = this.config.discoveryEnabled;
+    this.pairing = this.config.pairing;
+    this.server = createServer((req, res) => this.handleHttp(req, res));
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD });
+    this.connections = new Map();
+    this.signalConnections = new Set();
+    this.relayConnections = new Set();
+    this.deviceIndexes = { signal: new Map(), relay: new Map() };
+    this.codesByHash = new Map();
+    this.usedCodeHashes = new Map();
+    this.sessions = new Map();
+
     this.server.on('upgrade', (request, socket, head) => {
-      const url = new URL(request.url, `http://${request.headers.host}`);
+      let url;
+      try {
+        url = new URL(request.url || '/', 'http://localhost');
+      } catch {
+        socket.destroy();
+        return;
+      }
       if (url.pathname === '/ws' || url.pathname === '/' || url.pathname === '/signal') {
         this.wss.handleUpgrade(request, socket, head, (ws) => {
-          this.wss.emit('connection', ws, request);
+          this.wss.emit('connection', ws, request, url.pathname);
         });
       } else {
         socket.destroy();
       }
     });
+
+    this.pruneTimer = setInterval(() => this.pruneExpired(), 2000);
+    this.pruneTimer.unref?.();
+    if (!this.config.publicModeRequested && !this.discoveryEnabled) {
+      logger.warn(
+        'PUBLIC_MODE=false was ignored without TRUSTED_LAN_DISCOVERY=true; remaining in public mode'
+      );
+    }
   }
 
-  generateClientId() {
-    return Math.random().toString(36).substring(2, 10);
-  }
-
-  generateTransferId() {
-    return `transfer-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
+  configPayload() {
+    return {
+      protocol: 2,
+      publicMode: this.publicMode,
+      discoveryEnabled: this.discoveryEnabled,
+      pairing: {
+        codeTtlMs: this.pairing.codeTtlMs,
+        maxAttempts: this.pairing.maxAttempts,
+        verifyWindowMs: this.pairing.verifyWindowMs,
+      },
+    };
   }
 
   async handleHttp(req, res) {
-    // Serve static files from dist/
-    let url = req.url.split('?')[0];
-
-    // Default to index.html for SPA routing
-    if (url === '/' || !extname(url)) {
-      url = '/index.html';
+    let pathname = (req.url || '/').split('?')[0];
+    try {
+      pathname = decodeURIComponent(pathname);
+    } catch {
+      res.writeHead(400);
+      res.end('Bad Request');
+      return;
     }
-
-    const filePath = join(DIST_DIR, url);
+    if (pathname === '/' || !extname(pathname)) {
+      pathname = '/index.html';
+    }
+    if (pathname.includes('\0')) {
+      res.writeHead(400);
+      res.end('Bad Request');
+      return;
+    }
+    const distRoot = resolve(DIST_DIR);
+    const filePath = resolve(distRoot, `.${pathname}`);
+    if (filePath !== distRoot && !filePath.startsWith(`${distRoot}${sep}`)) {
+      res.writeHead(403);
+      res.end('Forbidden');
+      return;
+    }
 
     try {
       const content = await readFile(filePath);
       const ext = extname(filePath);
       const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-
       res.writeHead(200, {
         'Content-Type': contentType,
         'Cache-Control': 'no-cache, no-store, must-revalidate',
-        'Pragma': 'no-cache',
-        'Expires': '0'
+        Pragma: 'no-cache',
+        Expires: '0',
       });
       res.end(content);
     } catch (err) {
       if (err.code === 'ENOENT') {
-        // Try index.html for SPA routing
         try {
           const content = await readFile(join(DIST_DIR, 'index.html'));
           res.writeHead(200, {
             'Content-Type': 'text/html',
             'Cache-Control': 'no-cache, no-store, must-revalidate',
-            'Pragma': 'no-cache',
-            'Expires': '0'
+            Pragma: 'no-cache',
+            Expires: '0',
           });
           res.end(content);
         } catch {
@@ -108,601 +286,1146 @@ class FileTransferServer {
   }
 
   setupWebSocket() {
-    this.wss.on('connection', (ws, request) => {
-      const clientIp = request.socket.remoteAddress || 'unknown';
-      const url = new URL(request.url, `http://${request.headers.host}`);
-      const isP2P = url.pathname === '/signal';
-
-      logger.info('WebSocket connection', { ip: clientIp, path: url.pathname, isP2P });
-
-      if (isP2P) {
-        this.handleP2PConnection(ws, request);
-      } else {
-        this.handleRelayConnection(ws, request);
-      }
-    });
-  }
-
-  handleRelayConnection(ws, request) {
-    const clientIp = request.socket.remoteAddress || 'unknown';
-    logger.info('Relay connection', { ip: clientIp });
-
-    const clientId = this.generateClientId();
-    this.clients.set(clientId, { ws, name: null, connectedAt: Date.now() });
-
-    this.send(ws, { type: 'welcome', clientId });
-
-    ws.on('message', (data) => {
-      try {
-        const message = JSON.parse(data.toString());
-        this.handleMessage(clientId, message);
-      } catch (error) {
-        logger.error('Failed to parse message', error.message);
-        this.sendError(ws, 'INVALID_FORMAT', 'Failed to parse message');
-      }
-    });
-
-    ws.on('close', () => {
-      logger.info('Relay client disconnected', { clientId });
-      this.clients.delete(clientId);
-      this.broadcastClientList();
-    });
-
-    ws.on('error', (error) => {
-      logger.error('Relay WebSocket error', { clientId, error: error.message });
-    });
-  }
-
-  handleP2PConnection(ws, request) {
-    const clientIp = request.socket.remoteAddress || 'unknown';
-    logger.info('P2P connection', { ip: clientIp });
-
-    let deviceId = null;
-
-    ws.on('message', (data) => {
-      try {
-        const message = JSON.parse(data.toString());
-        deviceId = this.handleP2PMessage(ws, message, deviceId);
-      } catch (error) {
-        logger.error('Failed to parse P2P message', error.message);
-        this.sendP2PError(ws, 'INVALID_FORMAT', 'Failed to parse message');
-      }
-    });
-
-    ws.on('close', () => {
-      logger.info('P2P client disconnected', { deviceId });
-      if (deviceId) {
-        this.p2pClients.delete(deviceId);
-        this.broadcastP2PDeviceList();
-      }
-    });
-
-    ws.on('error', (error) => {
-      logger.error('P2P WebSocket error', { deviceId, error: error.message });
-    });
-  }
-
-  handleP2PMessage(ws, message, deviceId) {
-    switch (message.type) {
-      case 'register':
-        return this.handleP2PRegister(ws, message.payload);
-      case 'discover':
-        this.handleP2PDiscover(ws, deviceId);
-        return deviceId;
-      case 'generate-short-code':
-        this.handleGenerateShortCode(ws, message.payload);
-        return deviceId;
-      case 'verify-short-code':
-        this.handleVerifyShortCode(ws, message.payload);
-        return deviceId;
-      case 'revoke-short-code':
-        this.handleRevokeShortCode(ws, message.payload);
-        return deviceId;
-      case 'offer':
-        this.handleP2POffer(ws, message.payload);
-        return deviceId;
-      case 'answer':
-        this.handleP2PAnswer(ws, message.payload);
-        return deviceId;
-      case 'ice-candidate':
-        this.handleP2PIceCandidate(ws, message.payload);
-        return deviceId;
-      case 'peer-disconnect':
-        this.handleP2PPeerDisconnect(ws, message.payload, deviceId);
-        return deviceId;
-      case 'heartbeat':
-        this.sendP2P(ws, { type: 'heartbeat-ack', payload: { timestamp: Date.now() } });
-        return deviceId;
-      default:
-        logger.warn('Unknown P2P message type', { type: message.type });
-        return deviceId;
+    if (this._wsSetup) {
+      return;
     }
+    this._wsSetup = true;
+    this.wss.on('connection', (ws, _request, pathname) => {
+      const endpoint = pathname === '/signal' ? 'signal' : 'relay';
+      this.handleConnection(ws, endpoint);
+    });
   }
 
-  handleP2PRegister(ws, payload) {
-    const deviceId = payload?.deviceId;
-    if (!deviceId) {
-      this.sendP2PError(ws, 'INVALID_FORMAT', 'deviceId required');
-      return null;
-    }
-
-    const displayName = payload?.displayName || 'Unknown Device';
-    this.p2pClients.set(deviceId, {
+  handleConnection(ws, endpoint) {
+    const conn = {
+      id: crypto.randomBytes(8).toString('hex'),
       ws,
-      displayName,
-      capabilities: payload?.capabilities || ['file-transfer'],
-      status: 'online',
-      lastSeenAt: Date.now()
+      endpoint,
+      registered: false,
+      deviceId: null,
+      displayName: 'Unknown Device',
+      capabilities: [],
+      connectedAt: Date.now(),
+      session: null,
+      peer: null,
+      activeCodeHash: null,
+      verifyAttempts: [],
+    };
+    this.connections.set(conn.id, conn);
+    if (endpoint === 'signal') {
+      this.signalConnections.add(conn);
+    } else {
+      this.relayConnections.add(conn);
+    }
+    logger.info('WebSocket connected', { endpoint, connection: conn.id });
+
+    this.send(ws, { type: 'hello', payload: this.configPayload() });
+
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) {
+        this.sendError(conn, 'INVALID_FORMAT', 'Binary messages are not supported');
+        return;
+      }
+      let message;
+      try {
+        message = JSON.parse(data.toString());
+      } catch {
+        this.sendError(conn, 'INVALID_FORMAT', 'Failed to parse message');
+        return;
+      }
+      if (!isPlainObject(message) || typeof message.type !== 'string') {
+        this.sendError(conn, 'INVALID_FORMAT', 'Message type required');
+        return;
+      }
+      try {
+        this.handleMessage(conn, message);
+      } catch (error) {
+        logger.error('Message handler failed', { connection: conn.id, error: error?.message });
+        this.sendError(conn, 'SERVER_ERROR', 'Internal server error', message.type);
+      }
     });
 
-    logger.info('P2P device registered', { deviceId, displayName });
-    this.sendP2P(ws, { type: 'register-ack', payload: { deviceId, timestamp: Date.now() } });
-    this.broadcastP2PDeviceList();
-    return deviceId;
+    ws.on('close', () => {
+      logger.info('WebSocket disconnected', { endpoint, connection: conn.id });
+      this.cleanupConnection(conn);
+    });
+
+    ws.on('error', () => {
+      logger.warn('WebSocket error', { endpoint, connection: conn.id });
+    });
   }
 
-  handleP2PDiscover(ws, deviceId) {
-    const devices = Array.from(this.p2pClients.entries())
-      .filter(([id]) => id !== deviceId)
-      .map(([id, client]) => ({
-        deviceId: id,
-        displayName: client.displayName,
-        status: client.status,
-        lastSeenAt: client.lastSeenAt
-      }));
-
-    this.sendP2P(ws, { type: 'device-list', payload: { devices } });
+  handleMessage(conn, message) {
+    const type = message.type;
+    const payload = isPlainObject(message.payload) ? message.payload : {};
+    switch (type) {
+      case 'register':
+        this.handleRegister(conn, payload);
+        return;
+      case 'heartbeat':
+        this.send(conn.ws, {
+          type: 'heartbeat-ack',
+          payload: { timestamp: Date.now() },
+        });
+        return;
+      case 'generate-short-code':
+        this.handleGenerateShortCode(conn);
+        return;
+      case 'verify-short-code':
+        this.handleVerifyShortCode(conn, payload);
+        return;
+      case 'revoke-short-code':
+        this.handleRevokeShortCode(conn, payload);
+        return;
+      case 'lan-connect':
+        this.handleLanConnect(conn, payload);
+        return;
+      case 'peer-disconnect':
+        this.handlePeerDisconnect(conn, payload);
+        return;
+      case 'discover':
+        if (conn.endpoint !== 'signal') {
+          this.sendError(conn, 'INVALID_FORMAT', 'discover is only valid on /signal', type);
+          return;
+        }
+        this.handleDiscover(conn);
+        return;
+      case 'clients':
+        if (conn.endpoint !== 'relay') {
+          this.sendError(conn, 'INVALID_FORMAT', 'clients is only valid on relay', type);
+          return;
+        }
+        this.handleGetClients(conn);
+        return;
+      case 'offer':
+        this.handleP2POffer(conn, payload);
+        return;
+      case 'answer':
+        this.handleP2PAnswer(conn, payload);
+        return;
+      case 'ice-candidate':
+        this.handleP2PIceCandidate(conn, payload);
+        return;
+      case 'text':
+        this.handleRelayText(conn, payload);
+        return;
+      case 'file-meta':
+        this.handleRelayFileMeta(conn, payload);
+        return;
+      case 'file-chunk':
+        this.handleRelayFileChunk(conn, payload);
+        return;
+      case 'file-end':
+        this.handleRelayFileEnd(conn, payload);
+        return;
+      case 'file-cancel':
+        this.handleRelayFileCancel(conn, payload);
+        return;
+      default:
+        this.sendError(conn, 'INVALID_FORMAT', 'Unknown message type', type);
+    }
   }
 
-  handleGenerateShortCode(ws, payload) {
-    const deviceId = payload?.deviceId;
-    if (!deviceId) {
-      this.sendP2PError(ws, 'INVALID_FORMAT', 'deviceId required');
+  handleRegister(conn, payload) {
+    const rawName =
+      payload.displayName ??
+      payload.name ??
+      `${payload.browser || 'Unknown'} (${payload.os || 'Unknown'})`;
+    const displayName = sanitizeDisplayName(rawName);
+
+    let deviceId = payload.deviceId;
+    if (deviceId === undefined || deviceId === null || deviceId === '') {
+      deviceId = `peer-${crypto.randomBytes(6).toString('hex')}`;
+    }
+    if (typeof deviceId !== 'string' || !DEVICE_ID_PATTERN.test(deviceId)) {
+      this.sendError(conn, 'INVALID_FORMAT', 'Invalid deviceId', 'register');
       return;
     }
 
-    const expiresIn = payload?.expiresIn || 600; // 10 minutes default
-    const shortCode = this.generateShortCode(deviceId);
+    const index = this.deviceIndexes[conn.endpoint];
+    const ownerOfId = index.get(deviceId);
+    if (ownerOfId && ownerOfId !== conn) {
+      this.sendError(conn, 'DEVICE_ID_IN_USE', 'Device ID is already registered', 'register');
+      return;
+    }
+    if (conn.registered && conn.deviceId && conn.deviceId !== deviceId) {
+      if (index.get(conn.deviceId) === conn) {
+        index.delete(conn.deviceId);
+      }
+    }
 
-    this.sendP2P(ws, {
+    conn.registered = true;
+    conn.displayName = displayName;
+    conn.deviceId = deviceId;
+    conn.capabilities = Array.isArray(payload.capabilities)
+      ? payload.capabilities.filter((item) => typeof item === 'string').slice(0, 8)
+      : [];
+    index.set(deviceId, conn);
+
+    this.send(conn.ws, {
+      type: conn.endpoint === 'signal' ? 'register-ack' : 'registered',
+      payload: {
+        name: conn.displayName,
+        publicMode: this.publicMode,
+        discoveryEnabled: this.discoveryEnabled,
+        pairing: {
+          codeTtlMs: this.pairing.codeTtlMs,
+          maxAttempts: this.pairing.maxAttempts,
+        },
+        timestamp: Date.now(),
+      },
+    });
+    logger.info('Connection registered', {
+      endpoint: conn.endpoint,
+      connection: conn.id,
+      publicMode: this.publicMode,
+      discoveryEnabled: this.discoveryEnabled,
+    });
+    if (this.discoveryEnabled) {
+      this.broadcastList(conn.endpoint);
+    }
+  }
+
+  buildList(endpoint, excludeConn) {
+    if (endpoint === 'signal') {
+      const devices = [];
+      for (const candidate of this.signalConnections) {
+        if (
+          candidate !== excludeConn &&
+          candidate.registered &&
+          candidate.ws.readyState === WebSocket.OPEN
+        ) {
+          devices.push({
+            deviceId: candidate.deviceId,
+            displayName: candidate.displayName,
+            status: 'online',
+            lastSeenAt: candidate.connectedAt,
+          });
+        }
+      }
+      return { type: 'device-list', payload: { devices, discoveryEnabled: true, publicMode: false } };
+    }
+    const clients = [];
+    for (const candidate of this.relayConnections) {
+      if (
+        candidate !== excludeConn &&
+        candidate.registered &&
+        candidate.ws.readyState === WebSocket.OPEN
+      ) {
+        clients.push({
+          clientId: candidate.deviceId,
+          name: candidate.displayName,
+          connectedAt: candidate.connectedAt,
+        });
+      }
+    }
+    return { type: 'client-list', payload: { clients, discoveryEnabled: true, publicMode: false } };
+  }
+
+  handleDiscover(conn) {
+    if (!conn.registered) {
+      this.sendError(conn, 'NOT_REGISTERED', 'Register before discovering devices', 'discover');
+      return;
+    }
+    if (!this.discoveryEnabled) {
+      this.send(conn.ws, {
+        type: 'device-list',
+        payload: { devices: [], discoveryEnabled: false, publicMode: true },
+      });
+      return;
+    }
+    this.send(conn.ws, this.buildList('signal', conn));
+  }
+
+  handleGetClients(conn) {
+    if (!conn.registered) {
+      this.sendError(conn, 'NOT_REGISTERED', 'Register before requesting clients', 'clients');
+      return;
+    }
+    if (!this.discoveryEnabled) {
+      this.send(conn.ws, {
+        type: 'client-list',
+        payload: { clients: [], discoveryEnabled: false, publicMode: true },
+      });
+      return;
+    }
+    this.send(conn.ws, this.buildList('relay', conn));
+  }
+
+  broadcastList(endpoint) {
+    if (!this.discoveryEnabled) {
+      return;
+    }
+    const connections = endpoint === 'signal' ? this.signalConnections : this.relayConnections;
+    for (const conn of connections) {
+      if (conn.registered && conn.ws.readyState === WebSocket.OPEN) {
+        this.send(conn.ws, this.buildList(endpoint, conn));
+      }
+    }
+  }
+
+  revokeActiveCodeFor(conn) {
+    if (!conn.activeCodeHash) {
+      return;
+    }
+    const entry = this.codesByHash.get(conn.activeCodeHash);
+    if (entry && entry.owner === conn) {
+      this.codesByHash.delete(conn.activeCodeHash);
+    }
+    conn.activeCodeHash = null;
+  }
+
+  handleGenerateShortCode(conn) {
+    if (!conn.registered) {
+      this.sendError(conn, 'NOT_REGISTERED', 'Register before generating a code', 'generate-short-code');
+      return;
+    }
+    if (conn.session) {
+      this.sendError(conn, 'ALREADY_PAIRED', 'Disconnect before generating a new code', 'generate-short-code');
+      return;
+    }
+    this.revokeActiveCodeFor(conn);
+
+    const now = Date.now();
+    let code = null;
+    let hash = null;
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const candidate = generateShortCodeValue();
+      const candidateHash = sha256Hex(candidate);
+      if (this.codesByHash.has(candidateHash) || this.usedCodeHashes.has(candidateHash)) {
+        continue;
+      }
+      code = candidate;
+      hash = candidateHash;
+      break;
+    }
+    if (!code || !hash) {
+      this.sendError(conn, 'SERVER_ERROR', 'Could not allocate a pairing code', 'generate-short-code');
+      return;
+    }
+
+    const expiresAt = now + this.pairing.codeTtlMs;
+    const entry = {
+      hash,
+      owner: conn,
+      endpoint: conn.endpoint,
+      createdAt: now,
+      expiresAt,
+      attempts: 0,
+      maxAttempts: this.pairing.maxAttempts,
+    };
+    this.codesByHash.set(hash, entry);
+    conn.activeCodeHash = hash;
+
+    this.send(conn.ws, {
       type: 'short-code-generated',
       payload: {
-        shortCode: shortCode.code,
-        expiresAt: shortCode.expiresAt,
-        deviceId
-      }
+        shortCode: code,
+        expiresAt,
+        ttlMs: this.pairing.codeTtlMs,
+        maxAttempts: this.pairing.maxAttempts,
+      },
     });
-
-    logger.info('Short code generated', { deviceId, shortCode: shortCode.code });
+    logger.info('One-time pairing code issued', { endpoint: conn.endpoint });
   }
 
-  handleVerifyShortCode(ws, payload) {
-    const { shortCode } = payload;
-    if (!shortCode) {
-      this.sendP2PError(ws, 'INVALID_FORMAT', 'shortCode required');
+  handleVerifyShortCode(conn, payload) {
+    if (!conn.registered) {
+      this.sendError(conn, 'NOT_REGISTERED', 'Register before verifying a code', 'verify-short-code');
+      return;
+    }
+    if (conn.session) {
+      this.sendError(conn, 'ALREADY_PAIRED', 'Already paired', 'verify-short-code');
       return;
     }
 
-    const codeEntry = this.shortCodes.get(shortCode);
-    if (!codeEntry) {
-      this.sendP2PError(ws, 'SHORT_CODE_INVALID', 'Short code not found');
+    const now = Date.now();
+    const windowStart = now - this.pairing.verifyWindowMs;
+    conn.verifyAttempts = conn.verifyAttempts.filter((at) => at > windowStart);
+    if (conn.verifyAttempts.length >= this.pairing.maxAttempts) {
+      this.sendError(
+        conn,
+        'MAX_ATTEMPTS_REACHED',
+        'Too many verification attempts; wait before retrying',
+        'verify-short-code'
+      );
+      return;
+    }
+    conn.verifyAttempts.push(now);
+
+    const code = normalizeShortCode(payload.shortCode);
+    if (!code) {
+      this.sendError(conn, 'SHORT_CODE_INVALID', 'Short code not found', 'verify-short-code');
+      return;
+    }
+    const hash = sha256Hex(code);
+
+    const usedUntil = this.usedCodeHashes.get(hash);
+    if (usedUntil !== undefined) {
+      if (usedUntil > now) {
+        this.sendError(conn, 'SHORT_CODE_USED', 'Short code has already been used', 'verify-short-code');
+        return;
+      }
+      this.usedCodeHashes.delete(hash);
+    }
+
+    const entry = this.codesByHash.get(hash);
+    if (!entry || entry.endpoint !== conn.endpoint) {
+      this.sendError(conn, 'SHORT_CODE_INVALID', 'Short code not found', 'verify-short-code');
       return;
     }
 
-    if (Date.now() > codeEntry.expiresAt) {
-      this.sendP2PError(ws, 'SHORT_CODE_EXPIRED', 'Short code has expired');
+    if (now >= entry.expiresAt) {
+      this.removeCodeEntry(entry);
+      this.sendError(conn, 'SHORT_CODE_EXPIRED', 'Short code has expired', 'verify-short-code');
+      return;
+    }
+    if (entry.owner === conn) {
+      this.sendError(conn, 'CANNOT_PAIR_SELF', 'Cannot pair with your own code', 'verify-short-code');
+      return;
+    }
+    if (entry.attempts >= entry.maxAttempts) {
+      this.removeCodeEntry(entry);
+      this.sendError(
+        conn,
+        'MAX_ATTEMPTS_REACHED',
+        'Max verification attempts reached',
+        'verify-short-code'
+      );
+      return;
+    }
+    entry.attempts += 1;
+
+    if (
+      !entry.owner.registered ||
+      entry.owner.ws.readyState !== WebSocket.OPEN ||
+      entry.owner.session ||
+      entry.owner.endpoint !== conn.endpoint
+    ) {
+      this.removeCodeEntry(entry);
+      this.sendError(conn, 'SHORT_CODE_INVALID', 'Short code not found', 'verify-short-code');
       return;
     }
 
-    if (codeEntry.attemptCount >= codeEntry.maxAttempts) {
-      this.sendP2PError(ws, 'MAX_ATTEMPTS_REACHED', 'Max verification attempts reached');
+    // Atomic one-time claim: consume the code and bind both authenticated sockets
+    // before any further message can be processed.
+    this.removeCodeEntry(entry);
+    this.usedCodeHashes.set(hash, entry.expiresAt);
+
+    const session = this.createSession(entry.owner, conn, 'short-code', conn.endpoint);
+    if (!session) {
+      this.sendError(conn, 'PAIRING_UNAVAILABLE', 'Unable to establish pairing', 'verify-short-code');
       return;
     }
 
-    if (codeEntry.status !== 'active') {
-      this.sendP2PError(ws, 'SHORT_CODE_REVOKED', 'Short code is no longer active');
-      return;
-    }
-
-    // Increment attempt count
-    codeEntry.attemptCount++;
-
-    // Get target device info
-    const targetDevice = this.p2pClients.get(codeEntry.deviceId);
-    const displayName = targetDevice?.displayName || 'Unknown Device';
-
-    this.sendP2P(ws, {
+    this.sendPairEstablished(session, entry.owner, 'generator');
+    this.send(conn.ws, {
       type: 'short-code-verified',
       payload: {
-        shortCode,
-        deviceId: codeEntry.deviceId,
-        displayName
-      }
+        sessionId: session.id,
+        role: 'verifier',
+        reason: session.reason,
+        peer: this.peerInfo(entry.owner),
+      },
     });
-
-    logger.info('Short code verified', { shortCode, targetDevice: codeEntry.deviceId });
+    logger.info('Pairing established', {
+      endpoint: session.endpoint,
+      reason: 'short-code',
+    });
   }
 
-  handleRevokeShortCode(ws, payload) {
-    const { shortCode } = payload;
-    if (!shortCode) {
-      this.sendP2PError(ws, 'INVALID_FORMAT', 'shortCode required');
+  handleRevokeShortCode(conn, payload) {
+    if (!conn.registered) {
+      this.sendError(conn, 'NOT_REGISTERED', 'Register before revoking a code', 'revoke-short-code');
       return;
     }
-
-    const codeEntry = this.shortCodes.get(shortCode);
-    if (codeEntry) {
-      codeEntry.status = 'revoked';
-      this.sendP2P(ws, { type: 'short-code-revoked', payload: { shortCode } });
-      logger.info('Short code revoked', { shortCode });
-    } else {
-      this.sendP2PError(ws, 'SHORT_CODE_INVALID', 'Short code not found');
+    let revoked = false;
+    if (conn.activeCodeHash) {
+      this.revokeActiveCodeFor(conn);
+      revoked = true;
     }
+    if (typeof payload.shortCode === 'string') {
+      const code = normalizeShortCode(payload.shortCode);
+      if (code) {
+        const hash = sha256Hex(code);
+        const entry = this.codesByHash.get(hash);
+        if (entry && entry.owner === conn) {
+          this.removeCodeEntry(entry);
+          revoked = true;
+        }
+      }
+    }
+    if (!revoked) {
+      this.sendError(conn, 'SHORT_CODE_INVALID', 'No active code for this connection', 'revoke-short-code');
+      return;
+    }
+    this.send(conn.ws, { type: 'short-code-revoked', payload: { revoked: true } });
+    logger.info('One-time pairing code revoked', { endpoint: conn.endpoint });
   }
 
-  handleP2POffer(ws, payload) {
-    const { to, sdp } = payload;
-    if (!to || !sdp) {
-      this.sendP2PError(ws, 'INVALID_FORMAT', 'to and sdp required');
+  handleLanConnect(conn, payload) {
+    if (!this.discoveryEnabled) {
+      this.sendError(conn, 'DISCOVERY_DISABLED', 'Trusted LAN discovery is disabled', 'lan-connect');
       return;
     }
-
-    const senderDeviceId = this.findP2PDeviceIdBySocket(ws) || payload.from;
-    if (senderDeviceId && senderDeviceId === to) {
-      this.sendP2PError(ws, 'INVALID_FORMAT', 'Cannot connect to self');
+    if (!conn.registered) {
+      this.sendError(conn, 'NOT_REGISTERED', 'Register before connecting', 'lan-connect');
       return;
     }
-
-    const targetDevice = this.p2pClients.get(to);
-    if (!targetDevice) {
-      this.sendP2PError(ws, 'DEVICE_NOT_FOUND', 'Target device not found');
+    if (conn.session) {
+      this.sendError(conn, 'ALREADY_PAIRED', 'Already paired; disconnect first', 'lan-connect');
       return;
     }
+    const to = payload.to;
+    if (typeof to !== 'string' || !DEVICE_ID_PATTERN.test(to)) {
+      this.sendError(conn, 'INVALID_FORMAT', 'Target device required', 'lan-connect');
+      return;
+    }
+    const target = this.deviceIndexes[conn.endpoint].get(to);
+    if (
+      !target ||
+      target === conn ||
+      !target.registered ||
+      target.endpoint !== conn.endpoint ||
+      target.ws.readyState !== WebSocket.OPEN
+    ) {
+      this.sendError(conn, 'PAIRING_UNAVAILABLE', 'Unable to connect to target', 'lan-connect');
+      return;
+    }
+    if (target.session) {
+      this.sendError(conn, 'PAIRING_UNAVAILABLE', 'Unable to connect to target', 'lan-connect');
+      return;
+    }
+    const session = this.createSession(conn, target, 'trusted-lan', conn.endpoint);
+    if (!session) {
+      this.sendError(conn, 'PAIRING_UNAVAILABLE', 'Unable to establish pairing', 'lan-connect');
+      return;
+    }
+    this.sendPairEstablished(session, conn, 'initiator');
+    this.sendPairEstablished(session, target, 'responder');
+    logger.info('Pairing established', {
+      endpoint: session.endpoint,
+      reason: 'trusted-lan',
+    });
+  }
 
-    this.sendP2P(targetDevice.ws, {
+  requireSession(conn, payload, originalType) {
+    if (!conn.registered) {
+      this.sendError(conn, 'NOT_REGISTERED', 'Register first', originalType);
+      return null;
+    }
+    const session = conn.session;
+    if (
+      !session ||
+      session.closed ||
+      !conn.peer ||
+      conn.peer.session !== session ||
+      conn.peer.ws.readyState !== WebSocket.OPEN
+    ) {
+      this.sendError(conn, 'NOT_PAIRED', 'Pairing required', originalType);
+      return null;
+    }
+    if (!isPlainObject(payload)) {
+      this.sendError(conn, 'INVALID_FORMAT', 'Invalid payload', originalType);
+      return null;
+    }
+    if (payload.sessionId !== session.id) {
+      this.sendError(conn, 'FORBIDDEN_SESSION', 'Message does not belong to this session', originalType);
+      return null;
+    }
+    if (payload.from !== undefined && payload.from !== conn.deviceId) {
+      this.sendError(conn, 'FORBIDDEN_SOURCE', 'Message source does not match connection', originalType);
+      return null;
+    }
+    if (payload.to !== undefined && payload.to !== conn.peer.deviceId) {
+      this.sendError(conn, 'FORBIDDEN_TARGET', 'Message target is not your paired peer', originalType);
+      return null;
+    }
+    return session;
+  }
+
+  handlePeerDisconnect(conn, payload) {
+    const session = this.requireSession(conn, payload, 'peer-disconnect');
+    if (!session) {
+      return;
+    }
+    const peer = conn.peer;
+    const reason =
+      typeof payload.reason === 'string'
+        ? payload.reason.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64)
+        : 'local-disconnect';
+    this.send(peer.ws, {
+      type: 'peer-disconnect',
+      payload: {
+        sessionId: session.id,
+        from: conn.deviceId,
+        to: peer.deviceId,
+        reason,
+      },
+    });
+    this.endSession(session, reason, { notify: false });
+  }
+
+  handleP2POffer(conn, payload) {
+    if (conn.endpoint !== 'signal') {
+      this.sendError(conn, 'INVALID_FORMAT', 'offer is only valid on /signal', 'offer');
+      return;
+    }
+    const session = this.requireSession(conn, payload, 'offer');
+    if (!session) {
+      return;
+    }
+    if (!isPlainObject(payload.sdp) || typeof payload.sdp.sdp !== 'string') {
+      this.sendError(conn, 'INVALID_FORMAT', 'sdp required', 'offer');
+      return;
+    }
+    const peer = conn.peer;
+    this.send(peer.ws, {
       type: 'offer',
       payload: {
-        from: senderDeviceId,
-        to,
-        sdp
-      }
+        sessionId: session.id,
+        from: conn.deviceId,
+        fromName: conn.displayName,
+        to: peer.deviceId,
+        sdp: payload.sdp,
+      },
     });
-
-    this.sendP2P(ws, { type: 'offer-forwarded', payload: { from: senderDeviceId, to } });
-    logger.info('P2P offer forwarded', { from: senderDeviceId, to });
+    this.send(conn.ws, {
+      type: 'offer-forwarded',
+      payload: { sessionId: session.id, from: conn.deviceId, to: peer.deviceId },
+    });
   }
 
-  handleP2PAnswer(ws, payload) {
-    const { to, sdp } = payload;
-    if (!to || !sdp) {
-      this.sendP2PError(ws, 'INVALID_FORMAT', 'to and sdp required');
+  handleP2PAnswer(conn, payload) {
+    if (conn.endpoint !== 'signal') {
+      this.sendError(conn, 'INVALID_FORMAT', 'answer is only valid on /signal', 'answer');
       return;
     }
-
-    const targetDevice = this.p2pClients.get(to);
-    if (!targetDevice) {
-      this.sendP2PError(ws, 'DEVICE_NOT_FOUND', 'Target device not found');
+    const session = this.requireSession(conn, payload, 'answer');
+    if (!session) {
       return;
     }
-
-    this.sendP2P(targetDevice.ws, {
+    if (!isPlainObject(payload.sdp) || typeof payload.sdp.sdp !== 'string') {
+      this.sendError(conn, 'INVALID_FORMAT', 'sdp required', 'answer');
+      return;
+    }
+    const peer = conn.peer;
+    this.send(peer.ws, {
       type: 'answer',
       payload: {
-        from: payload.from,
-        to,
-        sdp
-      }
+        sessionId: session.id,
+        from: conn.deviceId,
+        fromName: conn.displayName,
+        to: peer.deviceId,
+        sdp: payload.sdp,
+      },
     });
-
-    this.sendP2P(ws, { type: 'answer-forwarded', payload: { from: payload.from, to } });
-    logger.info('P2P answer forwarded', { from: payload.from, to });
+    this.send(conn.ws, {
+      type: 'answer-forwarded',
+      payload: { sessionId: session.id, from: conn.deviceId, to: peer.deviceId },
+    });
   }
 
-  handleP2PIceCandidate(ws, payload) {
-    const { to, candidate } = payload;
-    if (!to || !candidate) {
-      this.sendP2PError(ws, 'INVALID_FORMAT', 'to and candidate required');
+  handleP2PIceCandidate(conn, payload) {
+    if (conn.endpoint !== 'signal') {
+      this.sendError(conn, 'INVALID_FORMAT', 'ice-candidate is only valid on /signal', 'ice-candidate');
       return;
     }
-
-    const targetDevice = this.p2pClients.get(to);
-    if (!targetDevice) {
-      return; // Silently fail for ICE candidates
+    const session = this.requireSession(conn, payload, 'ice-candidate');
+    if (!session) {
+      return;
     }
-
-    this.sendP2P(targetDevice.ws, {
+    if (!isPlainObject(payload.candidate)) {
+      this.sendError(conn, 'INVALID_FORMAT', 'candidate required', 'ice-candidate');
+      return;
+    }
+    const peer = conn.peer;
+    this.send(peer.ws, {
       type: 'ice-candidate',
       payload: {
-        from: payload.from,
-        to,
-        candidate
-      }
+        sessionId: session.id,
+        from: conn.deviceId,
+        to: peer.deviceId,
+        candidate: payload.candidate,
+      },
     });
-
-    this.sendP2P(ws, { type: 'ice-candidate-forwarded', payload: { from: payload.from, to } });
+    this.send(conn.ws, {
+      type: 'ice-candidate-forwarded',
+      payload: { sessionId: session.id, from: conn.deviceId, to: peer.deviceId },
+    });
   }
 
-  handleP2PPeerDisconnect(ws, payload, deviceId) {
-    const { to } = payload || {};
-    if (!to) {
-      this.sendP2PError(ws, 'INVALID_FORMAT', 'to required');
+  handleRelayText(conn, payload) {
+    if (conn.endpoint !== 'relay') {
+      this.sendError(conn, 'INVALID_FORMAT', 'text is only valid on relay', 'text');
       return;
     }
-    const from = deviceId || payload?.from;
-    const targetDevice = this.p2pClients.get(to);
-    if (targetDevice) {
-      this.sendP2P(targetDevice.ws, {
-        type: 'peer-disconnect',
-        payload: { from, to }
-      });
-    }
-  }
-
-  generateShortCode(deviceId) {
-    // Generate 6-character base32 random string
-    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
-    let data = '';
-    for (let i = 0; i < 6; i++) {
-      data += chars.charAt(Math.floor(Math.random() * chars.length));
-    }
-
-    // Calculate 2-char checksum using simple algorithm
-    let sum = 0;
-    for (let i = 0; i < data.length; i++) {
-      sum += data.charCodeAt(i);
-    }
-    const checksum = chars[sum % 26] + chars[(sum * 3) % 26];
-
-    const code = `${data}-${checksum}`;
-    const expiresAt = Date.now() + 600000; // 10 minutes
-
-    this.shortCodes.set(code, {
-      code,
-      deviceId,
-      createdAt: Date.now(),
-      expiresAt,
-      maxAttempts: 3,
-      attemptCount: 0,
-      status: 'active'
-    });
-
-    return { code, expiresAt };
-  }
-
-  broadcastP2PDeviceList() {
-    for (const [deviceId, client] of this.p2pClients.entries()) {
-      if (client.ws.readyState === WebSocket.OPEN) {
-        const devices = Array.from(this.p2pClients.entries())
-          .filter(([id]) => id !== deviceId)
-          .map(([id, peer]) => ({
-            deviceId: id,
-            displayName: peer.displayName,
-            status: peer.status,
-            lastSeenAt: peer.lastSeenAt
-          }));
-        this.sendP2P(client.ws, { type: 'device-list', payload: { devices } });
-      }
-    }
-  }
-
-  findP2PDeviceIdBySocket(ws) {
-    for (const [deviceId, client] of this.p2pClients.entries()) {
-      if (client.ws === ws) {
-        return deviceId;
-      }
-    }
-    return null;
-  }
-
-  sendP2P(ws, message) {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(message));
-    }
-  }
-
-  sendP2PError(ws, code, message) {
-    this.sendP2P(ws, { type: 'error', payload: { code, message } });
-  }
-
-  handleMessage(clientId, message) {
-    const client = this.clients.get(clientId);
-    if (!client) return;
-
-    switch (message.type) {
-      case 'register':
-        this.handleRegister(clientId, message.payload);
-        break;
-      case 'clients':
-        this.handleGetClients(clientId);
-        break;
-      case 'file-meta':
-        this.handleFileMeta(clientId, message.payload);
-        break;
-      case 'file-chunk':
-        this.handleFileChunk(clientId, message.payload);
-        break;
-      case 'file-end':
-        this.handleFileEnd(clientId, message.payload);
-        break;
-      case 'text':
-        this.handleText(clientId, message.payload);
-        break;
-      default:
-        logger.warn('Unknown message type', { clientId, type: message.type });
-    }
-  }
-
-  handleRegister(clientId, payload) {
-    const name = payload?.name || `${payload?.browser || 'Unknown'} (${payload?.os || 'Unknown'})`;
-    const client = this.clients.get(clientId);
-    if (client) {
-      client.name = name;
-      client.browser = payload?.browser;
-      client.os = payload?.os;
-    }
-    logger.info('Client registered', { clientId, name, browser: payload?.browser, os: payload?.os });
-    this.send(client.ws, { type: 'registered', clientId, name });
-    this.broadcastClientList();
-  }
-
-  handleGetClients(clientId) {
-    const clientList = Array.from(this.clients.entries())
-      .filter(([id]) => id !== clientId)
-      .map(([id, c]) => ({
-        clientId: id,
-        name: c.name || `${c.browser || 'Unknown'} (${c.os || 'Unknown'})`,
-        browser: c.browser,
-        os: c.os,
-        connectedAt: c.connectedAt
-      }));
-
-    const client = this.clients.get(clientId);
-    if (client) {
-      this.send(client.ws, { type: 'client-list', clients: clientList });
-    }
-  }
-
-  handleFileMeta(clientId, payload) {
-    const { to, fileName, fileSize, fileType, transferId } = payload;
-    const targetClient = this.clients.get(to);
-
-    if (!targetClient) {
-      const client = this.clients.get(clientId);
-      if (client) {
-        this.send(client.ws, { type: 'error', code: 'CLIENT_NOT_FOUND', message: 'Target client not found' });
-      }
+    const session = this.requireSession(conn, payload, 'text');
+    if (!session) {
       return;
     }
+    if (
+      typeof payload.text !== 'string' ||
+      Buffer.byteLength(payload.text, 'utf8') > MAX_RELAY_TEXT_BYTES
+    ) {
+      this.sendError(conn, 'INVALID_FORMAT', 'Invalid text payload', 'text');
+      return;
+    }
+    const peer = conn.peer;
+    this.send(peer.ws, {
+      type: 'text',
+      payload: {
+        sessionId: session.id,
+        from: conn.deviceId,
+        fromName: conn.displayName,
+        text: payload.text,
+      },
+    });
+  }
 
-    const tid = transferId || this.generateTransferId();
-    this.pendingFiles.set(tid, { from: clientId, to, metadata: { fileName, fileSize, fileType } });
+  handleRelayFileMeta(conn, payload) {
+    if (conn.endpoint !== 'relay') {
+      this.sendError(conn, 'INVALID_FORMAT', 'file-meta is only valid on relay', 'file-meta');
+      return;
+    }
+    const session = this.requireSession(conn, payload, 'file-meta');
+    if (!session) {
+      return;
+    }
+    const { transferId, fileSize } = payload;
+    if (typeof transferId !== 'string' || !TRANSFER_ID_PATTERN.test(transferId)) {
+      this.sendError(conn, 'INVALID_FORMAT', 'Invalid transferId', 'file-meta');
+      return;
+    }
+    if (session.transfers.has(transferId)) {
+      this.sendError(conn, 'TRANSFER_EXISTS', 'Transfer already exists', 'file-meta');
+      return;
+    }
+    if (session.transfers.size >= MAX_TRANSFERS_PER_SESSION) {
+      this.sendError(conn, 'TOO_MANY_TRANSFERS', 'Too many active transfers', 'file-meta');
+      return;
+    }
+    const fileName = sanitizeFileName(payload.fileName);
+    if (
+      !fileName ||
+      !Number.isSafeInteger(fileSize) ||
+      fileSize < 0 ||
+      fileSize > MAX_RELAY_FILE_SIZE
+    ) {
+      this.sendError(conn, 'INVALID_FORMAT', 'Invalid file metadata', 'file-meta');
+      return;
+    }
+    const fileType =
+      typeof payload.fileType === 'string' && payload.fileType.length > 0
+        ? payload.fileType.slice(0, 128)
+        : 'application/octet-stream';
+    let sha256 = null;
+    if (payload.sha256 !== undefined) {
+      if (typeof payload.sha256 !== 'string' || !SHA256_HEX_PATTERN.test(payload.sha256)) {
+        this.sendError(conn, 'INVALID_FORMAT', 'Invalid sha256', 'file-meta');
+        return;
+      }
+      sha256 = payload.sha256.toLowerCase();
+    }
 
-    this.send(targetClient.ws, {
-      type: 'file-meta',
-      transferId: tid,
-      from: clientId,
-      fromName: this.clients.get(clientId)?.name,
+    const peer = conn.peer;
+    const transfer = {
+      transferId,
+      from: conn,
+      to: peer,
       fileName,
       fileSize,
-      fileType
+      fileType,
+      sha256,
+      nextChunkIndex: 0,
+      totalChunks: null,
+      receivedBytes: 0,
+      createdAt: Date.now(),
+    };
+    session.transfers.set(transferId, transfer);
+    this.send(peer.ws, {
+      type: 'file-meta',
+      payload: {
+        sessionId: session.id,
+        transferId,
+        from: conn.deviceId,
+        fromName: conn.displayName,
+        fileName,
+        fileSize,
+        fileType,
+        ...(sha256 ? { sha256 } : {}),
+      },
     });
-
-    const sender = this.clients.get(clientId);
-    if (sender) {
-      this.send(sender.ws, { type: 'file-meta-sent', transferId: tid, to });
-    }
-
-    logger.info('File meta forwarded', { transferId: tid, from: clientId, to, fileName });
+    this.send(conn.ws, {
+      type: 'file-meta-sent',
+      payload: { sessionId: session.id, transferId, to: peer.deviceId },
+    });
   }
 
-  handleFileChunk(clientId, payload) {
-    const { transferId, chunk, chunkIndex, totalChunks } = payload;
-    const transfer = this.pendingFiles.get(transferId);
-
+  lookupTransferForSender(conn, session, payload, originalType) {
+    const transferId = payload.transferId;
+    if (typeof transferId !== 'string' || !TRANSFER_ID_PATTERN.test(transferId)) {
+      this.sendError(conn, 'INVALID_FORMAT', 'Invalid transferId', originalType);
+      return null;
+    }
+    const transfer = session.transfers.get(transferId);
     if (!transfer) {
-      logger.warn('Chunk for unknown transfer', { transferId, from: clientId });
+      this.sendError(conn, 'TRANSFER_NOT_FOUND', 'Transfer not found', originalType);
+      return null;
+    }
+    if (transfer.from !== conn) {
+      this.sendError(conn, 'FORBIDDEN_TRANSFER', 'Transfer does not belong to this sender', originalType);
+      return null;
+    }
+    return transfer;
+  }
+
+  handleRelayFileChunk(conn, payload) {
+    if (conn.endpoint !== 'relay') {
+      this.sendError(conn, 'INVALID_FORMAT', 'file-chunk is only valid on relay', 'file-chunk');
       return;
     }
-
-    const targetClient = this.clients.get(transfer.to);
-    if (targetClient) {
-      this.send(targetClient.ws, {
-        type: 'file-chunk',
-        transferId,
+    const session = this.requireSession(conn, payload, 'file-chunk');
+    if (!session) {
+      return;
+    }
+    const transfer = this.lookupTransferForSender(conn, session, payload, 'file-chunk');
+    if (!transfer) {
+      return;
+    }
+    const { chunk, chunkIndex, totalChunks } = payload;
+    if (!isValidBase64Chunk(chunk)) {
+      this.sendError(conn, 'INVALID_FORMAT', 'Invalid chunk payload', 'file-chunk');
+      return;
+    }
+    const chunkBytes = Buffer.from(chunk, 'base64').length;
+    if (chunkBytes > MAX_RELAY_CHUNK_BYTES) {
+      this.sendError(conn, 'INVALID_FORMAT', 'Chunk too large', 'file-chunk');
+      return;
+    }
+    if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex !== transfer.nextChunkIndex) {
+      this.sendError(conn, 'INVALID_FORMAT', 'Unexpected chunk sequence', 'file-chunk');
+      return;
+    }
+    if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > 1_000_000) {
+      this.sendError(conn, 'INVALID_FORMAT', 'Invalid totalChunks', 'file-chunk');
+      return;
+    }
+    if (transfer.totalChunks !== null && transfer.totalChunks !== totalChunks) {
+      this.sendError(conn, 'INVALID_FORMAT', 'Inconsistent totalChunks', 'file-chunk');
+      return;
+    }
+    if (chunkIndex >= totalChunks || transfer.receivedBytes + chunkBytes > transfer.fileSize) {
+      this.sendError(conn, 'INVALID_FORMAT', 'Chunk exceeds declared file metadata', 'file-chunk');
+      return;
+    }
+    transfer.totalChunks = totalChunks;
+    transfer.nextChunkIndex += 1;
+    transfer.receivedBytes += chunkBytes;
+    const peer = conn.peer;
+    this.send(peer.ws, {
+      type: 'file-chunk',
+      payload: {
+        sessionId: session.id,
+        transferId: transfer.transferId,
         chunk,
         chunkIndex,
         totalChunks,
-        from: clientId
-      });
-    }
-  }
-
-  handleFileEnd(clientId, payload) {
-    const { transferId } = payload;
-    const transfer = this.pendingFiles.get(transferId);
-
-    if (!transfer) {
-      logger.warn('End for unknown transfer', { transferId, from: clientId });
-      return;
-    }
-
-    const targetClient = this.clients.get(transfer.to);
-    if (targetClient) {
-      this.send(targetClient.ws, {
-        type: 'file-end',
-        transferId,
-        from: clientId
-      });
-    }
-
-    this.pendingFiles.delete(transferId);
-    logger.info('File transfer complete', { transferId });
-  }
-
-  handleText(clientId, payload) {
-    const { to, text } = payload;
-    const targetClient = this.clients.get(to);
-
-    if (!targetClient) {
-      const client = this.clients.get(clientId);
-      if (client) {
-        this.send(client.ws, { type: 'error', code: 'CLIENT_NOT_FOUND', message: 'Target client not found' });
-      }
-      return;
-    }
-
-    this.send(targetClient.ws, {
-      type: 'text',
-      from: clientId,
-      fromName: this.clients.get(clientId)?.name,
-      text
+        from: conn.deviceId,
+      },
     });
   }
 
-  broadcastClientList() {
-    for (const [clientId, client] of this.clients.entries()) {
-      if (client.ws.readyState === WebSocket.OPEN) {
-        const clientList = Array.from(this.clients.entries())
-          .filter(([id]) => id !== clientId)  // Exclude self
-          .map(([id, c]) => ({
-            clientId: id,
-            name: c.name || `${c.browser || 'Unknown'} (${c.os || 'Unknown'})`,
-            browser: c.browser,
-            os: c.os,
-            connectedAt: c.connectedAt
-          }));
-        this.send(client.ws, { type: 'client-list', clients: clientList });
+  handleRelayFileEnd(conn, payload) {
+    if (conn.endpoint !== 'relay') {
+      this.sendError(conn, 'INVALID_FORMAT', 'file-end is only valid on relay', 'file-end');
+      return;
+    }
+    const session = this.requireSession(conn, payload, 'file-end');
+    if (!session) {
+      return;
+    }
+    const transfer = this.lookupTransferForSender(conn, session, payload, 'file-end');
+    if (!transfer) {
+      return;
+    }
+    const expectedChunks = transfer.totalChunks ?? 0;
+    const complete =
+      transfer.fileSize === 0
+        ? transfer.nextChunkIndex === 0 && transfer.receivedBytes === 0
+        : transfer.totalChunks !== null &&
+          transfer.nextChunkIndex === expectedChunks &&
+          transfer.receivedBytes === transfer.fileSize;
+    if (!complete) {
+      this.sendError(conn, 'INCOMPLETE_TRANSFER', 'Transfer is incomplete', 'file-end');
+      return;
+    }
+    let sha256 = transfer.sha256;
+    if (payload.sha256 !== undefined) {
+      if (typeof payload.sha256 !== 'string' || !SHA256_HEX_PATTERN.test(payload.sha256)) {
+        this.sendError(conn, 'INVALID_FORMAT', 'Invalid sha256', 'file-end');
+        return;
+      }
+      const endSha256 = payload.sha256.toLowerCase();
+      if (sha256 && sha256 !== endSha256) {
+        this.sendError(conn, 'CHECKSUM_MISMATCH', 'Declared checksums differ', 'file-end');
+        return;
+      }
+      sha256 = endSha256;
+    }
+    const peer = conn.peer;
+    this.send(peer.ws, {
+      type: 'file-end',
+      payload: {
+        sessionId: session.id,
+        transferId: transfer.transferId,
+        from: conn.deviceId,
+        ...(sha256 ? { sha256 } : {}),
+      },
+    });
+    session.transfers.delete(transfer.transferId);
+  }
+
+  handleRelayFileCancel(conn, payload) {
+    if (conn.endpoint !== 'relay') {
+      this.sendError(conn, 'INVALID_FORMAT', 'file-cancel is only valid on relay', 'file-cancel');
+      return;
+    }
+    const session = this.requireSession(conn, payload, 'file-cancel');
+    if (!session) {
+      return;
+    }
+    const transferId = payload.transferId;
+    if (typeof transferId !== 'string' || !TRANSFER_ID_PATTERN.test(transferId)) {
+      this.sendError(conn, 'INVALID_FORMAT', 'Invalid transferId', 'file-cancel');
+      return;
+    }
+    const transfer = session.transfers.get(transferId);
+    if (!transfer) {
+      this.sendError(conn, 'TRANSFER_NOT_FOUND', 'Transfer not found', 'file-cancel');
+      return;
+    }
+    if (transfer.from !== conn && transfer.to !== conn) {
+      this.sendError(conn, 'FORBIDDEN_TRANSFER', 'Transfer does not belong to this session', 'file-cancel');
+      return;
+    }
+    const peer = conn.peer;
+    const reason =
+      typeof payload.reason === 'string'
+        ? payload.reason.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 128)
+        : 'cancelled';
+    session.transfers.delete(transferId);
+    this.send(peer.ws, {
+      type: 'file-cancel',
+      payload: {
+        sessionId: session.id,
+        transferId,
+        from: conn.deviceId,
+        reason,
+      },
+    });
+  }
+
+  createSession(a, b, reason, endpoint) {
+    if (
+      !a ||
+      !b ||
+      a === b ||
+      a.endpoint !== endpoint ||
+      b.endpoint !== endpoint ||
+      !a.registered ||
+      !b.registered ||
+      a.session ||
+      b.session ||
+      a.ws.readyState !== WebSocket.OPEN ||
+      b.ws.readyState !== WebSocket.OPEN
+    ) {
+      return null;
+    }
+    this.revokeActiveCodeFor(a);
+    this.revokeActiveCodeFor(b);
+    const id = crypto.randomBytes(24).toString('base64url');
+    const session = {
+      id,
+      endpoint,
+      reason,
+      a,
+      b,
+      createdAt: Date.now(),
+      closed: false,
+      transfers: new Map(),
+    };
+    this.sessions.set(id, session);
+    a.session = session;
+    a.peer = b;
+    b.session = session;
+    b.peer = a;
+    return session;
+  }
+
+  peerInfo(conn) {
+    return { deviceId: conn.deviceId, displayName: conn.displayName };
+  }
+
+  sendPairEstablished(session, conn, role) {
+    this.send(conn.ws, {
+      type: 'pair-established',
+      payload: {
+        sessionId: session.id,
+        role,
+        reason: session.reason,
+        peer: this.peerInfo(conn.peer),
+      },
+    });
+  }
+
+  removeCodeEntry(entry) {
+    if (!entry) {
+      return;
+    }
+    const current = this.codesByHash.get(entry.hash);
+    if (current === entry) {
+      this.codesByHash.delete(entry.hash);
+    }
+    if (entry.owner.activeCodeHash === entry.hash) {
+      entry.owner.activeCodeHash = null;
+    }
+  }
+
+  endSession(session, reason, options = {}) {
+    if (!session || session.closed) {
+      return;
+    }
+    session.closed = true;
+    this.sessions.delete(session.id);
+    const members = [session.a, session.b];
+    for (const member of members) {
+      this.revokeActiveCodeFor(member);
+      if (member.session === session) {
+        member.session = null;
+        member.peer = null;
+      }
+    }
+    session.transfers.clear();
+
+    const { notify = false, exclude = null } = options;
+    if (notify) {
+      for (const member of members) {
+        if (member === exclude) {
+          continue;
+        }
+        const other = member === session.a ? session.b : session.a;
+        if (member.ws.readyState === WebSocket.OPEN && member.registered) {
+          this.send(member.ws, {
+            type: 'peer-disconnect',
+            payload: {
+              sessionId: session.id,
+              from: other.deviceId,
+              to: member.deviceId,
+              reason,
+            },
+          });
+        }
+      }
+    }
+  }
+
+  cleanupConnection(conn) {
+    if (!conn || conn._cleaned) {
+      return;
+    }
+    conn._cleaned = true;
+    if (conn.session && !conn.session.closed) {
+      this.endSession(conn.session, 'peer-disconnected', { notify: true, exclude: conn });
+    }
+    this.revokeActiveCodeFor(conn);
+    if (conn.registered && conn.deviceId) {
+      const index = this.deviceIndexes[conn.endpoint];
+      if (index.get(conn.deviceId) === conn) {
+        index.delete(conn.deviceId);
+      }
+    }
+    this.connections.delete(conn.id);
+    if (conn.endpoint === 'signal') {
+      this.signalConnections.delete(conn);
+    } else {
+      this.relayConnections.delete(conn);
+    }
+    if (this.discoveryEnabled) {
+      this.broadcastList(conn.endpoint);
+    }
+  }
+
+  pruneExpired() {
+    const now = Date.now();
+    for (const [hash, entry] of this.codesByHash.entries()) {
+      if (now >= entry.expiresAt) {
+        this.removeCodeEntry(entry);
+      }
+    }
+    for (const [hash, expiresAt] of this.usedCodeHashes.entries()) {
+      if (expiresAt <= now) {
+        this.usedCodeHashes.delete(hash);
+      }
+    }
+    for (const session of this.sessions.values()) {
+      for (const [transferId, transfer] of session.transfers.entries()) {
+        if (now - transfer.createdAt > TRANSFER_IDLE_TTL_MS) {
+          session.transfers.delete(transferId);
+        }
       }
     }
   }
 
   send(ws, message) {
-    if (ws.readyState === WebSocket.OPEN) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(message));
     }
   }
 
-  sendError(ws, code, message) {
-    this.send(ws, { type: 'error', code, message });
+  sendError(conn, code, message, originalType) {
+    const payload = { code, message };
+    if (originalType) {
+      payload.originalType = originalType;
+    }
+    this.send(conn.ws, { type: 'error', payload });
   }
 
   start(port) {
     const listenPort = port || PORT;
     this.setupWebSocket();
     this.server.listen(listenPort, HOST, () => {
-      logger.info(`Server started on http://${HOST}:${listenPort} (serving static files + WebSocket)`);
+      logger.info(
+        `Server started on http://${HOST}:${listenPort} (publicMode=${this.publicMode}, trustedLanDiscovery=${this.discoveryEnabled})`
+      );
     });
   }
 
   stop() {
+    clearInterval(this.pruneTimer);
+    for (const conn of this.connections.values()) {
+      try {
+        conn.ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
     this.wss.close();
     this.server.close();
-    this.clients.clear();
-    this.pendingFiles.clear();
+    this.connections.clear();
+    this.signalConnections.clear();
+    this.relayConnections.clear();
+    this.deviceIndexes.signal.clear();
+    this.deviceIndexes.relay.clear();
+    this.codesByHash.clear();
+    this.usedCodeHashes.clear();
+    this.sessions.clear();
     logger.info('Server stopped');
   }
 }
 
-// Start server
-const server = new FileTransferServer();
-server.start();
+const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  const server = new FileTransferServer();
+  server.start();
+}

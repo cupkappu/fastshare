@@ -6,6 +6,11 @@
 #
 #   2. Run with:
 #      docker compose up -d
+#
+# Default posture is PUBLIC_MODE (pairing-code only, no discovery/broadcast).
+# TRUSTED_LAN_DISCOVERY=true is an explicit trusted-LAN opt-in; never enable it
+# on an internet-facing deployment. Put outer authentication/TLS in front of the
+# whole origin (including /signal and /ws) when exposing FastShare remotely.
 
 services:
   fastshare:
@@ -17,6 +22,11 @@ services:
     environment:
       - PORT=8459
       - HOST=0.0.0.0
+      - PUBLIC_MODE=${PUBLIC_MODE:-true}
+      - TRUSTED_LAN_DISCOVERY=${TRUSTED_LAN_DISCOVERY:-false}
+      - PAIRING_CODE_TTL_SECONDS=${PAIRING_CODE_TTL_SECONDS:-120}
+      - PAIRING_CODE_MAX_ATTEMPTS=${PAIRING_CODE_MAX_ATTEMPTS:-5}
+      - PAIRING_VERIFY_WINDOW_SECONDS=${PAIRING_VERIFY_WINDOW_SECONDS:-60}
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8459/"]
       interval: 30s

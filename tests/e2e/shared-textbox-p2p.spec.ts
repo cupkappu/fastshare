@@ -114,7 +114,9 @@ test.describe('Shared TextBox - P2P Mode', () => {
 
 test.describe('Shared TextBox - P2P Mode Connection Flow', () => {
   test('should connect two clients via short code', async () => {
-    const browser = await chromium.launch();
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
+    });
     const context1 = await browser.newContext();
     const context2 = await browser.newContext();
     
@@ -205,7 +207,9 @@ test.describe('Shared TextBox - P2P Mode Connection Flow', () => {
   });
 
   test('should show disconnect button when connected', async () => {
-    const browser = await chromium.launch();
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
+    });
     const context = await browser.newContext();
     const page = await context.newPage();
     

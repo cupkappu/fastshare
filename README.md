@@ -1,14 +1,35 @@
 # FastShare
 
-A WebRTC-based peer-to-peer file sharing tool, similar to LocalSend, with support for local network discovery and remote connections via short codes.
+A WebRTC-based peer-to-peer file sharing tool with a server-authorized one-time
+pairing flow. Public mode is the default: devices are not listed, broadcast, or
+addressable by ID until two connections are explicitly paired through a
+server-issued, short-lived, single-use code.
 
 ## Features
 
-- **Local Network Sharing**: Automatically discover devices on the same WiFi network and transfer files directly
-- **Remote Connections**: Connect to devices on different networks using 8-character short codes
-- **Auto-Reconnect**: Previously paired devices automatically reconnect using cookie-based storage
-- **P2P Transfer**: Files are transferred directly between devices using WebRTC DataChannels - no server relay
-- **Secure**: DTLS encryption, short code checksums, and rate limiting
+- **Public mode by default**: no device discovery, registration broadcasts, or
+  client-list events; strangers cannot learn device names/IDs or interact by ID.
+- **One-time pairing codes**: `crypto.randomInt` on the server, stored hashed,
+  never logged, explicit short TTL (default 120 s), attempt limits, atomic
+  single-use claim, replay protection.
+- **Connection-bound sessions**: the server binds both actual WebSocket
+  connections, validates both parties' session membership on every signaling
+  and relay message, and rejects forged sources/targets/sessions.
+- **P2P transfers**: WebRTC DataChannels with DTLS; text/image sync and ordered,
+  SHA-256-verified file transfer; WebCrypto with bundled `@noble/hashes` fallback
+  on non-secure LAN HTTP origins.
+- **Relay transfers**: server-routed text and file lifecycle (`file-meta`,
+  `file-chunk`, `file-end`, `file-cancel`) authorized per paired session;
+  disconnect/unpair/reconnect clears both authorizations, old codes, and
+  in-flight transfers.
+- **Cleanup on disconnect**: both clients and the server drop pairing state; the
+  frontend closes old RTC peer connections/data channels and discards partial
+  transfers; reconnecting requires a fresh one-time code.
+- **Explicit trusted LAN discovery**: legacy discovery/list/broadcast behavior is
+  retained only when `TRUSTED_LAN_DISCOVERY=true` is configured deliberately.
+  LAN pairing still creates a server-authoritative session.
+- **No IP/proxy-header trust**: identity, authorization, and rate limits never
+  use socket IPs, `X-Forwarded-*`, or client-supplied `from`/`to` routing.
 
 ## Quick Start
 
@@ -20,191 +41,316 @@ A WebRTC-based peer-to-peer file sharing tool, similar to LocalSend, with suppor
 ### Installation
 
 ```bash
-# Install dependencies
 npm install
 
-# Start development server (frontend)
-npm run dev
-
-# Start signaling server (backend)
-npm run server
-
-# Or run both concurrently
+# Start development frontend (Vite) + server
 npm run dev:all
-```
 
-### Development
+# Or separately
+npm run dev
+npm run server
+```
 
 Open [http://localhost:5173](http://localhost:5173) in your browser.
 
-### Build
+### Build / type-check / tests
 
 ```bash
-# Build for production
+npm run type-check
 npm run build
-
-# Preview production build
-npm run preview
+npm test
+# If port 5173 or 8459 is occupied locally, pick another test web port:
+# PLAYWRIGHT_PORT=5273 npm test
 ```
 
-### Plain HTTP, trusted HTTPS, and reverse proxy
+## Configuration
 
-The Node server serves the frontend and both WebSocket endpoints on one port (default `8459`):
+All configuration is server-side environment variables. Copy `.env.example` or
+set them in `docker-compose.yml`. Defaults are fail-closed for public use.
 
-- `/signal` — P2P signaling WebSocket
-- `/` — relay WebSocket (the Vite dev server proxies `/ws` and `/signal` to `127.0.0.1:8459`)
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PUBLIC_MODE` | `true` | Default posture: pairing-code only, no discovery/broadcast. `PUBLIC_MODE=false` alone does **not** enable discovery. |
+| `TRUSTED_LAN_DISCOVERY` | `false` | Explicit opt-in for trusted-LAN discovery/list broadcasts and `lan-connect`. Never enable outside a trusted LAN. |
+| `PAIRING_CODE_TTL_SECONDS` | `120` | Explicit short lifetime for one-time codes; clamped to 1–300 s by the server. |
+| `PAIRING_CODE_MAX_ATTEMPTS` | `5` | Per-code attempt cap and per-connection verification window cap; clamped to 1–10. |
+| `PAIRING_VERIFY_WINDOW_SECONDS` | `60` | Sliding window for per-connection verification attempt limiting; clamped to 10–600 s. |
+| `PORT` / `HOST` | `8459` / `0.0.0.0` | Listening address for HTTP, `/signal`, and relay WebSocket. |
+
+Trusted LAN test configuration (explicit, isolated lab only):
+
+```bash
+PUBLIC_MODE=false TRUSTED_LAN_DISCOVERY=true npm run server
+```
+
+## Plain HTTP, trusted HTTPS, reverse proxy, and outer access control
+
+The Node server serves static files and both WebSocket endpoints on one port
+(default `8459`):
+
+- `/signal` — P2P pairing and signaling WebSocket
+- `/` or `/ws` — Relay WebSocket (Vite dev proxies `/ws` and `/signal` to `127.0.0.1:8459`)
 - `http://127.0.0.1:8459/` — static page and health probe
 
-Plain LAN HTTP remains supported. Browsers do not expose Web Crypto (`crypto.subtle`) to non-localhost HTTP origins; FastShare detects this, shows a non-blocking notice, and uses the locally bundled `@noble/hashes` SHA-256 implementation. Its digest is byte-for-byte identical to WebCrypto and no checksum verification is skipped. WebCrypto is preferred and used automatically on `https://` and `http://localhost`.
+Plain LAN HTTP remains supported. Browsers do not expose Web Crypto
+(`crypto.subtle`) to non-localhost HTTP origins; FastShare detects this, shows a
+non-blocking notice, and uses the locally bundled `@noble/hashes` SHA-256
+implementation. Its digest is identical to WebCrypto and no checksum
+verification is skipped. WebCrypto is preferred on `https://` and
+`http://localhost`.
 
-For production, terminate TLS at a trusted reverse proxy such as Caddy and forward the same origin to the loopback HTTP backend:
+### Two security layers — keep both
+
+1. **Outer access control (deployment edge)**: When exposing FastShare beyond an
+   isolated lab, require trusted-user authentication at the reverse proxy for the
+   whole origin, covering HTTP, WebSocket upgrades for `/signal`, and `/ws`.
+   For example, Caddy with an Authelia auth gate (or equivalent) over the entire
+   site. Anonymous public access must stay off. Do not remove, bypass, or weaken
+   this layer.
+2. **Application pairing (FastShare server)**: The app never assumes the proxy
+   authenticated a user and never treats `X-Forwarded-User`, `X-Forwarded-For`,
+   `X-Forwarded-Proto`, or any other proxy header as identity. Every connection
+   still needs a one-time pairing code to obtain a session.
+
+Outer access control is not a substitute for app pairing, and app pairing is not
+a substitute for outer access control.
+
+Example trusted-HTTPS reverse proxy with whole-origin authentication (replace
+the placeholder domain; do not copy production credentials into the repo):
 
 ```caddyfile
-example.internal {
+share.example.internal {
+  # Whole-origin auth gate, including /signal and /ws upgrades.
+  forward_auth 127.0.0.1:9091 {
+    uri /api/verify?rd=https://share.example.internal/
+  }
   reverse_proxy 127.0.0.1:8459
 }
 ```
 
-Caddy forwards HTTP and WebSocket upgrades for `/` and `/signal`; the frontend derives `wss://<browser-host>/signal` from its own `https://` origin, so no internal hostname or domain is hardcoded. With Nginx, keep WebSocket upgrade headers and set the forwarded headers at the trusted proxy:
+The frontend derives `wss://<browser-host>/signal` and relay WebSocket URLs from
+its own origin, so no internal hostname or deployment domain is hardcoded. With
+Nginx, keep WebSocket upgrade headers (`/` and `/signal`) and do not rely on
+client-supplied headers; forwarded headers must be overwritten by the trusted
+proxy if used for logging/routing, never for identity:
 
 ```nginx
 server {
   listen 443 ssl;
-  server_name example.internal;
+  server_name share.example.internal;
   # ssl_certificate ...;
 
+  # Apply trusted-user auth here for ALL locations including /signal and /ws.
   location / {
+    auth_request /auth;
     proxy_pass http://127.0.0.1:8459;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
     proxy_set_header Host $host;
-    proxy_set_header X-Forwarded-Proto $scheme;
-    proxy_set_header X-Forwarded-Host $host;
   }
 }
 ```
 
-FastShare derives external links from the browser origin and does not trust client-supplied `X-Forwarded-*` headers; any such headers must be overwritten by the trusted proxy. Keep health checks on IPv4 loopback (`http://127.0.0.1:8459/`), because the server listens on IPv4 (`0.0.0.0`) while `localhost` can resolve to `::1` in minimal containers.
+FastShare ignores client-supplied `X-Forwarded-*` headers for identity/routing.
+Keep health checks on IPv4 loopback (`http://127.0.0.1:8459/`), because the
+server listens on IPv4 (`0.0.0.0`) while `localhost` can resolve to `::1` in
+minimal containers.
 
 ## Usage
 
-### Local File Transfer
+### Pairing (both Relay and P2P modes)
 
-1. Open FastShare on both devices (must be on same WiFi network)
-2. Select the target device from the discovered devices list
-3. Choose files to send
-4. Recipient accepts the transfer
-5. Files are saved to the download directory
+1. On device B choose **Generate Short Code**. The server issues a one-time code
+   in `XXXXXX-YY` format (cryptographically random) and displays its short TTL
+   countdown, e.g. `Expires in: 120s`.
+2. On device A choose **Enter Code**, enter the displayed code, and connect.
+3. The server atomically consumes the code and binds A and B's actual
+   WebSocket connections into one session. Both sides receive a `sessionId` and
+   peer display metadata only after this step.
+4. Codes are single-use, short-lived, attempt-limited, and never logged. The
+   code is invalidated on use, revoke, disconnect, or owner socket close.
 
-### Remote File Transfer
+### Connection status and reconnect
 
-**Receiver:**
-1. Click "Generate Short Code"
-2. Share the 8-character code with the sender
+- A paired session is required before text, files, or signaling can be sent.
+  There is no ID-based interaction and no cookie-based auto-pairing.
+- Click **Disconnect** (or close/reload a tab) to unpair. The server clears both
+  parties' authorization, pending/old codes, and in-flight relay transfers; the
+  frontend closes old RTC connections/data channels and clears partial transfers.
+- To reconnect, generate a new one-time code. Reusing an old/consumed/expired
+  code is rejected; old session messages are rejected even after a new session
+  is established.
 
-**Sender:**
-1. Click "Remote Connection"
-2. Enter the short code
-3. Click "Connect"
-4. Send files as usual
+### Local network / trusted LAN discovery (explicit opt-in only)
 
-### Auto-Reconnect
+When `TRUSTED_LAN_DISCOVERY=true` is set deliberately on an isolated trusted
+LAN, the server restores device-list broadcasts and `lan-connect`:
+- P2P: discovered devices appear; clicking one asks the server to create a
+  server-authorized trusted-LAN session before WebRTC signaling is forwarded.
+- Relay: discovered relay clients appear; clicking one uses the same
+  server-authorized trusted-LAN session.
+- Public mode default never exposes these lists/broadcasts; `lan-connect` is
+  rejected with `DISCOVERY_DISABLED`.
 
-- Previously connected devices are saved
-- Next time you open FastShare, it automatically attempts to reconnect
-- Clear paired devices in settings if needed
+### Sending files, text, and images
+
+- Select a paired device, then choose a file, type in the shared text box, or
+  paste images. P2P binary transfers are direct WebRTC DataChannel transfers;
+  Relay transfers are forwarded by the server only within the paired session.
+- P2P file transfers verify SHA-256 in both directions and report checksum or
+  transfer errors visibly. Relay transfers validate sequence, declared size,
+  sender ownership, and session membership for every meta/chunk/end/cancel event.
+
+## Protocol summary
+
+Both `/signal` and `/ws` begin with `hello` (protocol 2, `publicMode`,
+`discoveryEnabled`, pairing TTL/attempt config). No connection ID or peer
+metadata is sent before pairing.
+
+- Common: `register`, `generate-short-code`, `verify-short-code`,
+  `revoke-short-code`, `lan-connect` (explicit LAN only), `peer-disconnect`,
+  `heartbeat`.
+- P2P (`/signal`): `offer`, `answer`, `ice-candidate`, `discover` (empty in
+  public mode); all forwarded messages require matching `sessionId`, server-side
+  `from`/`to`, and reject forged payloads with `FORBIDDEN_*`/`NOT_PAIRED`.
+- Relay (`/ws`): `clients` (empty in public mode), `text`, `file-meta`,
+  `file-chunk`, `file-end`, `file-cancel`; all require the paired session,
+  matching peer/session, and server-authoritative transfer ownership.
+- `disconnect`, socket close, and reconnect clear both sides' sessions, active
+  codes, and in-flight transfers.
+
+See `specs/001-webrtc-file-share/contracts/signaling-api.md` for the v2 contract
+and error codes.
+
+## Security model
+
+- **Server identity**: each socket has an internal server-generated identity.
+  Client-provided `deviceId` is display metadata only; routing/authorization uses
+  the socket's paired session.
+- **Pairing code**: generated with `crypto.randomInt`; stored server-side by
+  SHA-256 hash only; deleted when consumed/expired/revoked; consumed hashes kept
+  only until original expiry to reject replay; never included in logs/errors.
+- **Atomic claim**: verification validates expiry, attempt count, and both
+  sockets synchronously before consuming and binding. Concurrent verifies yield
+  one session; the loser gets `SHORT_CODE_USED`.
+- **Attempt limiting**: per-connection sliding-window cap and per-code cap;
+  invalid guesses count against the connection limit (no IP needed).
+- **Session authorization**: P2P signaling and all relay data/control messages
+  require both connections to be paired to the same live session; payload
+  `from`/`to`/`sessionId` must match server-known values. The server rewrites
+  forwarded `from`/`to` from the authenticated sockets.
+- **Cleanup**: `peer-disconnect`, socket close, and frontend transport failure
+  clear both session bindings, active codes, relay transfer maps, and close old
+  RTC/channels/text/file state.
+- **No IP/proxy dependency**: no `remoteAddress`, `X-Forwarded-*`, or proxy
+  header is used for auth or rate limits.
+- **No code logging**: server and client log only message/event types, never
+  code values; tests assert codes absent from server and browser logs.
+
+## Dual-host acceptance checklist (isolated lab + observer C)
+
+Use only isolated local/synthetic data and a private lab. Do not use production
+systems, real domains, or devices belonging to others. Do not merge/deploy.
+
+Prerequisites: three clean browser profiles/devices A, B, and observer C (or
+three local browser contexts) pointed at a locally started FastShare server built
+from this branch; synthetic text, images, and files only. Record server output to
+a local temp file for the no-code-log check.
+
+1. **Public default configuration**
+   - Start server without discovery flags (`PUBLIC_MODE=true`,
+     `TRUSTED_LAN_DISCOVERY=false`; default).
+   - Open Relay and P2P views on A, B, C. Confirm every device/client list is
+     empty even after refreshes and registration; C sees no names, IDs, or
+     broadcast events.
+   - From C's browser console or test client, try `offer`/`answer`/
+     `ice-candidate`/`peer-disconnect`/`text`/`file-*` with guessed IDs/session
+     and `lan-connect`; confirm `NOT_PAIRED`/`DISCOVERY_DISABLED` and no data
+     forwarded to A/B.
+2. **One-time code controls**
+   - On B generate a code; confirm `XXXXXX-YY`, server TTL shown in UI
+     (e.g. `Expires in: 120s`), and the code does not appear in server or browser
+     console logs.
+   - From C submit wrong codes repeatedly; confirm attempt limit
+     (`MAX_ATTEMPTS_REACHED`).
+   - Expire a code (use isolated test server `PAIRING_CODE_TTL_SECONDS=1` and
+     wait); confirm `SHORT_CODE_EXPIRED`. Revoke another; confirm it can no
+     longer pair.
+   - Have B and C attempt the same valid code concurrently; confirm exactly one
+     pair succeeds and the other is `SHORT_CODE_USED`; replay from C is rejected.
+3. **Paired transfers (P2P and Relay)**
+   - Pair A and B via the code in P2P mode; confirm both show connected status and
+     remote IDs match each other's localStorage device IDs; C remains
+     disconnected with empty lists.
+   - Exchange bidirectional text and an inline pasted image; confirm remote
+     images have identical data URLs/rendered dimensions.
+   - Send synthetic files A→B and B→A (e.g. 256 KiB and 192 KiB with non-round
+     sizes); confirm downloads match byte length and SHA-256 in both directions.
+   - Repeat pairing/text/image/bidirectional file SHA-256 checks in Relay mode.
+4. **Forged-message rejection**
+   - While A/B are paired, use a raw WebSocket client or test helper to send
+     valid-session messages with wrong `from`, wrong `to`, wrong `sessionId`, or
+     chunk/end from the non-owner; confirm `FORBIDDEN_SOURCE`,
+     `FORBIDDEN_TARGET`, `FORBIDDEN_SESSION`, `FORBIDDEN_TRANSFER`, or
+     `INVALID_FORMAT`/`INCOMPLETE_TRANSFER` and no forwarding.
+   - Start a relay transfer, disconnect, then retry old `sessionId`/`transferId`;
+     confirm `NOT_PAIRED`/`TRANSFER_NOT_FOUND`.
+5. **Disconnect/reconnect cleanup**
+   - Click Disconnect on A in P2P and Relay mode; confirm both sides show
+     Disconnected, old RTC peer connections/data channels report closed, old
+     codes are consumed/invalid, and partial transfers disappear/fail visibly.
+   - Reconnect with a fresh code; confirm the old session is rejected
+     (`NOT_PAIRED` or `FORBIDDEN_SESSION`), new text/file transfer works, and the
+     old RTC was closed before the new one opened.
+6. **Trusted LAN discovery (explicit opt-in only)**
+   - On a separate isolated server set `PUBLIC_MODE=false
+     TRUSTED_LAN_DISCOVERY=true`; confirm lists/broadcasts appear only on that
+     server, clicking a discovered device creates a server session, and forged
+     source/messages are still rejected. Verify default public server rejects
+     `lan-connect` with `DISCOVERY_DISABLED`.
+7. **Proxy / HTTP regression**
+   - Serve the backend behind a local trusted TLS proxy (Caddy/Nginx) that
+     terminates TLS and forwards `/` and `/signal` upgrades (plus whole-origin
+     auth in real deployments); confirm the browser derives `wss://` and completes
+     pairing/transfer.
+   - Confirm spoofed `X-Forwarded-Host`/`X-Forwarded-Proto` request headers do not
+     alter the app or identity, and LAN HTTP still works with local SHA-256
+     fallback (non-secure context notice shown, WebCrypto used on localhost/HTTPS).
+8. **Evidence and cleanup**
+   - Fill the cleanup checklist in `SECURITY_REPORT.md`; stop local test servers
+     and proxies, delete temp certs/keys/profile data/synthetic downloads, and
+     confirm nothing was deployed or merged.
 
 ## Project Structure
 
 ```
 fastshare/
+├── server/index.js                 # HTTP static + /signal + relay WS, pairing/session auth
 ├── src/
-│   ├── components/       # Vue 3 UI components
-│   │   ├── DeviceList.vue
-│   │   ├── FileSelector.vue
-│   │   ├── TransferProgress.vue
-│   │   ├── ShortCodeInput.vue
-│   │   ├── ShortCodeDisplay.vue
-│   │   └── ShortCodeManager.vue
-│   ├── services/         # Core business logic
-│   │   ├── discovery.ts
-│   │   ├── webrtc.ts
-│   │   ├── transfer.ts
-│   │   ├── fileReceiver.ts
-│   │   ├── shortCodeGenerator.ts
-│   │   ├── shortCodeVerifier.ts
-│   │   ├── remoteConnection.ts
-│   │   ├── autoReconnect.ts
-│   │   ├── shortCodeManager.ts
-│   │   ├── rateLimiter.ts
-│   │   └── shortCodeBlacklist.ts
-│   ├── models/           # TypeScript type definitions
-│   │   ├── device.ts
-│   │   ├── connection.ts
-│   │   └── fileTransferSession.ts
-│   ├── stores/           # Vue 3 state management
-│   │   ├── connection.ts
-│   │   └── transfer.ts
-│   ├── utils/            # Utility functions
-│   │   ├── storage.ts
-│   │   ├── cookie.ts
-│   │   ├── crypto.ts
-│   │   ├── base32.ts
-│   │   ├── checksum.ts
-│   │   ├── logger.ts
-│   │   ├── sanitize.ts
-│   │   ├── wakeLock.ts
-│   │   └── notifications.ts
-│   ├── config/           # Configuration
-│   │   └── index.ts
-│   ├── App.vue           # Main app component
-│   └── main.ts           # Entry point
-├── server/
-│   └── index.js          # Signaling server (WebSocket)
-├── specs/
-│   └── 001-webrtc-file-share/
-│       ├── spec.md       # Feature specification
-│       ├── plan.md       # Implementation plan
-│       ├── research.md   # Technical research
-│       ├── data-model.md # Data model
-│       ├── quickstart.md # Quick start guide
-│       └── tasks.md      # Task list
-└── package.json
+│   ├── App.tsx                     # Mode switch, pairing UI, transfer list, shared text
+│   ├── components/                 # DeviceList, FileSelector, PairingPanel, etc.
+│   ├── hooks/
+│   │   ├── useP2P.ts               # P2P signaling/pairing/RTC cleanup
+│   │   └── useWebSocket.ts         # Relay pairing/session/transfers
+│   ├── services/                   # signalClient, wsClient, p2p*, fileTransfer
+│   ├── types/                      # Shared message/pairing types
+│   └── utils/                      # sha256 fallback, rich text sanitization
+├── tests/e2e/                      # Playwright regression + security/browser acceptance
+├── specs/001-webrtc-file-share/    # Contract/data model/spec documents
+├── .env.example                    # Config example
+├── docker-compose*.yml             # Default public mode; explicit LAN opt-in
+└── SECURITY_REPORT.md              # Acceptance evidence, limitations, cleanup checklist
 ```
 
 ## Technology Stack
 
-- **Frontend**: Vue 3 + TypeScript + Vite
-- **WebRTC**: simple-peer
-- **State Management**: Vue 3 Reactives
-- **Storage**: IndexedDB (encrypted) + Cookies
-- **Signaling**: Node.js + WebSocket (ws)
-- **Build**: Vite 8
-- **Linting**: ESLint + Prettier
-
-## API
-
-### Signaling Server (WebSocket)
-
-The signaling server handles device discovery and WebRTC signaling:
-
-- `register` - Register device
-- `discover` - Get device list
-- `offer` / `answer` - WebRTC connection setup
-- `ice-candidate` - ICE candidate exchange
-- `generate-short-code` - Generate short code
-- `verify-short-code` - Verify short code
-
-See `specs/001-webrtc-file-share/contracts/signaling-api.md` for full API documentation.
-
-## Security
-
-- **DTLS Encryption**: All WebRTC data is encrypted
-- **Short Code Checksum**: Base32Check2 prevents input errors
-- **Rate Limiting**: Prevents brute force attacks
-- **Input Sanitization**: XSS prevention
-- **Encrypted Storage**: Short codes stored encrypted in IndexedDB
+- **Frontend**: React 18 + TypeScript + Vite
+- **WebRTC**: native `RTCPeerConnection` + ordered data channels
+- **Transport**: Node.js + `ws` (signaling, relay, static server)
+- **Hashing**: WebCrypto SHA-256 with `@noble/hashes` fallback
+- **Testing**: Playwright (Chromium) with isolated local servers and synthetic data
+- **Build**: Vite 6, TypeScript 5.7
 
 ## Browser Support
 
@@ -213,7 +359,23 @@ See `specs/001-webrtc-file-share/contracts/signaling-api.md` for full API docume
 - Safari (latest)
 - Edge (latest)
 
-**Note**: Trusted HTTPS is recommended for production. Plain LAN HTTP remains usable with the locally bundled SHA-256 fallback; see "Plain HTTP, trusted HTTPS, and reverse proxy".
+Trusted HTTPS is recommended outside loopback/LAN. Plain LAN HTTP remains usable
+with the bundled SHA-256 fallback.
+
+## Limitations
+
+- Pairing/session state is in-memory and single-process; running multiple server
+  replicas behind a load balancer needs sticky sessions or shared state (out of
+  scope for this branch's isolated verification).
+- LAN-discovery opt-in trusts the network to expose device metadata; it is
+  intentionally disabled by default and should only be enabled on trusted LANs.
+- Application-level pairing does not replace edge authentication/TLS; outer
+  access control remains required for remote deployments.
+- WebRTC connectivity still depends on the network's ICE/STUN path; no TURN
+  infrastructure is added here.
+- Rate limiting is per-connection/code (not IP-based, by design), so an attacker
+  able to open many connections gets separate attempt windows; short single-use
+  code TTL and entropy bound guessing, while edge access control limits abuse.
 
 ## License
 
@@ -227,25 +389,14 @@ Third-party template files listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICE
 1. Fork the repository
 2. Create a feature branch
 3. Make your changes
-4. Run tests
-5. Submit a pull request
+4. Run `npm run type-check`, `npm run build`, `npm test`
+5. Submit a pull request (do not merge/deploy without review)
 
 ## Troubleshooting
 
-### Connection Issues
-
-- Ensure both devices are on the same network (for local transfer)
-- Check firewall settings
-- Verify signaling server is running
-
-### Short Code Not Working
-
-- Verify the code is entered correctly (no 0/O, 1/I confusion)
-- Check if code has expired (10 minutes)
-- Ensure code hasn't been revoked
-
-### Slow Transfer Speeds
-
-- Check network bandwidth
-- Move closer to WiFi router
-- Reduce number of concurrent transfers
+- Ensure the signaling/relay server is running (`npm run server` or `npm run dev:all`).
+- In public mode, empty device lists are expected; pair with a one-time code.
+- Short code errors: `SHORT_CODE_INVALID` (wrong/revoked/unknown),
+  `SHORT_CODE_EXPIRED` (TTL passed), `SHORT_CODE_USED` (replay/concurrent loser),
+  `MAX_ATTEMPTS_REACHED` (attempt limit), `CANNOT_PAIR_SELF`.
+- For connection diagnostics and proxy notes, see `CONNECTION_DIAGNOSIS.md`.

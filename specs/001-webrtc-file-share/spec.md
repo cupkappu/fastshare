@@ -5,6 +5,8 @@
 **Status**: Draft
 **Input**: 用户描述：一个支持本地 webrtc 和远程连入的类似 localsend 的软件，支持不在一个 wifi 的时候通过输入短码自动连接，而短码存储在 cookie 里面，默认连入
 
+> **Status note (v2 security hardening)**: The original discovery/cookie auto-connect draft below is superseded by `contracts/signaling-api.md` v2 and `README.md`: public mode is the default (no discovery/broadcast/ID interaction); pairing uses server-issued one-time codes with short TTL, attempt limits, and connection-bound sessions; cookie auto-reconnect is removed; trusted LAN discovery is explicit opt-in only.
+
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - 局域网内设备发现与文件传输 (Priority: P1)

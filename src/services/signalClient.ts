@@ -1,62 +1,114 @@
-import { Message } from '../types';
+import {
+  Message,
+  PairEstablishedPayload,
+  ServerHelloPayload,
+} from '../types';
 
 type MessageHandler = (message: Message) => void;
+type StateHandler = (state: 'open' | 'closed') => void;
+
+interface ServerErrorPayload {
+  code?: string;
+  message?: string;
+  originalType?: string;
+}
+
+function toServerError(payload: ServerErrorPayload): Error {
+  const error = new Error(payload.message || payload.code || 'Server error');
+  (error as Error & { code?: string }).code = payload.code;
+  return error;
+}
 
 class SignalClient {
   private ws: WebSocket | null = null;
   private url: string;
   private deviceId: string | null = null;
   private messageHandlers: Set<MessageHandler> = new Set();
+  private stateHandlers: Set<StateHandler> = new Set();
   private reconnectAttempts = 0;
   private maxReconnectAttempts = 5;
   private reconnectDelay = 1000;
+  private reconnectTimer: number | null = null;
   private shouldReconnect = true;
   private heartbeatInterval: number | null = null;
+  private serverConfig: ServerHelloPayload | null = null;
 
   constructor() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsPath = window.location.port === '5173' ? '/signal' : '/signal';
-    this.url = `${protocol}//${window.location.host}${wsPath}`;
+    this.url = `${protocol}//${window.location.host}/signal`;
   }
 
   connect(deviceId: string): Promise<string> {
     const self = this;
-    return new Promise(function(resolve, reject) {
+    return new Promise(function (resolve, reject) {
       self.shouldReconnect = true;
       self.deviceId = deviceId;
-      self.ws = new WebSocket(self.url);
+      if (self.reconnectTimer !== null) {
+        window.clearTimeout(self.reconnectTimer);
+        self.reconnectTimer = null;
+      }
+      const socket = new WebSocket(self.url);
+      self.ws = socket;
+      let settled = false;
 
-      self.ws.onopen = function() {
+      socket.onopen = function () {
+        if (self.ws !== socket) {
+          return;
+        }
         console.log('[SignalClient] Connected');
         self.reconnectAttempts = 0;
         self.register(deviceId);
         self.startHeartbeat();
-        resolve(deviceId);
+        self.notifyState('open');
+        if (!settled) {
+          settled = true;
+          resolve(deviceId);
+        }
       };
 
-      self.ws.onmessage = function(event) {
+      socket.onmessage = function (event) {
         try {
           const message: Message = JSON.parse(event.data);
+          if (message.type === 'hello') {
+            self.serverConfig = message.payload as ServerHelloPayload;
+          }
           console.log('[SignalClient] Received:', message.type);
-
-          self.messageHandlers.forEach(function(handler) { handler(message); });
+          self.messageHandlers.forEach(function (handler) {
+            handler(message);
+          });
         } catch (error) {
           console.error('[SignalClient] Failed to parse message:', error);
         }
       };
 
-      self.ws.onerror = function(error) {
+      socket.onerror = function (error) {
         console.error('[SignalClient] Error:', error);
-        reject(error);
+        if (!settled) {
+          settled = true;
+          reject(error);
+        }
       };
 
-      self.ws.onclose = function() {
+      socket.onclose = function () {
+        if (self.ws === socket) {
+          self.ws = null;
+        }
         console.log('[SignalClient] Disconnected');
         self.stopHeartbeat();
+        self.notifyState('closed');
         if (self.shouldReconnect && self.reconnectAttempts < self.maxReconnectAttempts) {
           self.reconnectAttempts++;
-          console.log('[SignalClient] Reconnecting... (' + self.reconnectAttempts + '/' + self.maxReconnectAttempts + ')');
-          setTimeout(function() { self.connect(deviceId).catch(function() {}); }, self.reconnectDelay * self.reconnectAttempts);
+          console.log(
+            '[SignalClient] Reconnecting... (' +
+              self.reconnectAttempts +
+              '/' +
+              self.maxReconnectAttempts +
+              ')'
+          );
+          self.reconnectTimer = window.setTimeout(function () {
+            self.reconnectTimer = null;
+            self.connect(deviceId).catch(function () {});
+          }, self.reconnectDelay * self.reconnectAttempts);
         }
       };
     });
@@ -64,10 +116,17 @@ class SignalClient {
 
   disconnect() {
     this.shouldReconnect = false;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.stopHeartbeat();
-    if (this.ws) {
-      this.ws.close();
+    const socket = this.ws;
+    if (socket) {
+      socket.onclose = null;
+      socket.close();
       this.ws = null;
+      this.notifyState('closed');
     }
   }
 
@@ -86,8 +145,8 @@ class SignalClient {
       payload: {
         deviceId,
         displayName: displayName || browserInfo.displayName,
-        capabilities: ['file-transfer', 'short-code']
-      }
+        capabilities: ['file-transfer', 'short-code'],
+      },
     });
   }
 
@@ -95,103 +154,110 @@ class SignalClient {
     this.send({ type: 'discover', payload: {} });
   }
 
-  generateShortCode(deviceId: string): Promise<{ shortCode: string; expiresAt: number }> {
-    return new Promise((resolve, reject) => {
-      const handler = (message: Message) => {
-        if (message.type === 'short-code-generated') {
-          this.messageHandlers.delete(handler);
-          resolve(message.payload as { shortCode: string; expiresAt: number });
-        } else if (message.type === 'error') {
-          this.messageHandlers.delete(handler);
-          reject(new Error((message.payload as { message: string }).message));
-        }
-      };
-      this.messageHandlers.add(handler);
-      this.send({
-        type: 'generate-short-code',
-        payload: { deviceId, expiresIn: 600 }
-      });
-    });
+  generateShortCode(): Promise<{
+    shortCode: string;
+    expiresAt: number;
+    ttlMs: number;
+    maxAttempts: number;
+  }> {
+    return this.request(
+      'generate-short-code',
+      {},
+      'short-code-generated'
+    );
   }
 
-  verifyShortCode(shortCode: string): Promise<{ deviceId: string; displayName: string }> {
-    return new Promise((resolve, reject) => {
-      const handler = (message: Message) => {
-        if (message.type === 'short-code-verified') {
-          this.messageHandlers.delete(handler);
-          resolve(message.payload as { deviceId: string; displayName: string });
-        } else if (message.type === 'error') {
-          this.messageHandlers.delete(handler);
-          reject(new Error((message.payload as { message: string }).message));
-        }
-      };
-      this.messageHandlers.add(handler);
-      this.send({
-        type: 'verify-short-code',
-        payload: { shortCode }
-      });
-    });
+  verifyShortCode(shortCode: string): Promise<PairEstablishedPayload> {
+    return this.request('verify-short-code', { shortCode }, 'short-code-verified');
   }
 
-  revokeShortCode(shortCode: string): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const handler = (message: Message) => {
-        if (message.type === 'short-code-revoked') {
-          this.messageHandlers.delete(handler);
-          resolve();
-        } else if (message.type === 'error') {
-          this.messageHandlers.delete(handler);
-          reject(new Error((message.payload as { message: string }).message));
-        }
-      };
-      this.messageHandlers.add(handler);
-      this.send({
-        type: 'revoke-short-code',
-        payload: { shortCode }
-      });
-    });
+  revokeShortCode(shortCode?: string): Promise<void> {
+    const payload: Record<string, unknown> = {};
+    if (shortCode) {
+      payload.shortCode = shortCode;
+    }
+    return this.request('revoke-short-code', payload, 'short-code-revoked').then(() => undefined);
   }
 
-  sendOffer(to: string, sdp: RTCSessionDescriptionInit) {
+  lanConnect(to: string): Promise<PairEstablishedPayload> {
+    return this.request('lan-connect', { to }, 'pair-established');
+  }
+
+  sendOffer(sessionId: string, to: string, sdp: RTCSessionDescriptionInit) {
     this.send({
       type: 'offer',
       payload: {
+        sessionId,
         from: this.deviceId,
         to,
-        sdp
-      }
+        sdp,
+      },
     });
   }
 
-  sendAnswer(to: string, sdp: RTCSessionDescriptionInit) {
+  sendAnswer(sessionId: string, to: string, sdp: RTCSessionDescriptionInit) {
     this.send({
       type: 'answer',
       payload: {
+        sessionId,
         from: this.deviceId,
         to,
-        sdp
-      }
+        sdp,
+      },
     });
   }
 
-  sendPeerDisconnect(to: string) {
+  sendPeerDisconnect(sessionId: string, to: string, reason = 'local-disconnect') {
     this.send({
       type: 'peer-disconnect',
       payload: {
+        sessionId,
         from: this.deviceId,
-        to
-      }
+        to,
+        reason,
+      },
     });
   }
 
-  sendIceCandidate(to: string, candidate: RTCIceCandidateInit) {
+  sendIceCandidate(sessionId: string, to: string, candidate: RTCIceCandidateInit) {
     this.send({
       type: 'ice-candidate',
       payload: {
+        sessionId,
         from: this.deviceId,
         to,
-        candidate
-      }
+        candidate,
+      },
+    });
+  }
+
+  private request<T>(type: string, payload: Record<string, unknown>, expectedType: string): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        cleanup();
+        reject(new Error(`Timed out waiting for ${expectedType}`));
+      }, 10000);
+      const handler = (message: Message) => {
+        if (message.type === expectedType) {
+          cleanup();
+          resolve(message.payload as T);
+          return;
+        }
+        if (message.type === 'error') {
+          const errorPayload = (message.payload || {}) as ServerErrorPayload;
+          if (errorPayload.originalType && errorPayload.originalType !== type) {
+            return;
+          }
+          cleanup();
+          reject(toServerError(errorPayload));
+        }
+      };
+      const cleanup = () => {
+        window.clearTimeout(timer);
+        this.messageHandlers.delete(handler);
+      };
+      this.messageHandlers.add(handler);
+      this.send({ type, payload });
     });
   }
 
@@ -200,8 +266,21 @@ class SignalClient {
     return () => this.messageHandlers.delete(handler);
   }
 
+  onState(handler: StateHandler) {
+    this.stateHandlers.add(handler);
+    return () => this.stateHandlers.delete(handler);
+  }
+
+  private notifyState(state: 'open' | 'closed') {
+    this.stateHandlers.forEach((handler) => handler(state));
+  }
+
   getDeviceId() {
     return this.deviceId;
+  }
+
+  getServerConfig() {
+    return this.serverConfig;
   }
 
   isConnected() {
@@ -209,13 +288,16 @@ class SignalClient {
   }
 
   private startHeartbeat() {
+    this.stopHeartbeat();
     this.heartbeatInterval = window.setInterval(() => {
-      this.send({ type: 'heartbeat', payload: {} });
-    }, 30000); // Every 30 seconds
+      if (this.isConnected()) {
+        this.send({ type: 'heartbeat', payload: {} });
+      }
+    }, 30000);
   }
 
   private stopHeartbeat() {
-    if (this.heartbeatInterval) {
+    if (this.heartbeatInterval !== null) {
       clearInterval(this.heartbeatInterval);
       this.heartbeatInterval = null;
     }

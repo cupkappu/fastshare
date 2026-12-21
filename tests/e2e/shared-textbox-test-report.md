@@ -1,5 +1,7 @@
 # 共享文本框功能测试报告
 
+
+> Historical pre-public-mode report. Current public-mode pairing, Relay/P2P regression results, screenshots, and cleanup evidence are recorded in `SECURITY_REPORT.md`; Relay synchronization now requires one-time-code pairing.
 ## 测试概述
 
 本次测试验证了 FastShare 应用的共享文本框功能，支持两种模式：

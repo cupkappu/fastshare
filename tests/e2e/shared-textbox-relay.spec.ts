@@ -95,95 +95,72 @@ test.describe('Shared TextBox - Relay Mode', () => {
 });
 
 test.describe('Shared TextBox - Relay Mode Two-Client Sync', () => {
-  test('should sync text between two clients in relay mode', async () => {
-    test.setTimeout(45000); // Increase timeout for this test
-    
-    // Launch two browser contexts
-    const browser = await chromium.launch();
+  test('should pair via one-time code and sync text between two clients in public relay mode', async () => {
+    test.setTimeout(45000);
+
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
+    });
     const context1 = await browser.newContext();
     const context2 = await browser.newContext();
-    
     const page1 = await context1.newPage();
     const page2 = await context2.newPage();
-    
+
     try {
-      // Both clients navigate to the app
       await page1.goto('/');
       await page2.goto('/');
-      
-      // Wait for both apps to load
       await page1.waitForSelector('h1', { timeout: 10000 });
       await page2.waitForSelector('h1', { timeout: 10000 });
-      
-      console.log('Both clients loaded');
-      
-      // Wait for client lists to populate
-      await page1.waitForTimeout(2000);
-      await page2.waitForTimeout(2000);
-      
-      // Get initial device counts
-      const getDeviceCount = async (page: any) => {
-        const heading = await page.locator('.device-list h3').textContent();
-        const match = heading?.match(/\((\d+)\)/);
-        return match ? parseInt(match[1]) : 0;
-      };
-      
-      // Refresh to ensure lists are up to date
-      await page1.click('button:has-text("Refresh")');
-      await page2.click('button:has-text("Refresh")');
       await page1.waitForTimeout(1500);
       await page2.waitForTimeout(1500);
-      
-      const count1 = await getDeviceCount(page1);
-      const count2 = await getDeviceCount(page2);
-      
-      console.log(`Client 1 sees ${count1} devices, Client 2 sees ${count2} devices`);
-      
-      // Verify each client sees the other
-      expect(count1).toBeGreaterThanOrEqual(1);
-      expect(count2).toBeGreaterThanOrEqual(1);
-      
-      // Client 1 selects Client 2 from device list
-      const deviceItems1 = page1.locator('.device-item');
-      const deviceCount1 = await deviceItems1.count();
-      console.log('Client 1 sees', deviceCount1, 'device items');
-      
-      if (deviceCount1 > 0) {
-        // Click on the first device
-        await deviceItems1.first().click();
-        await page1.waitForTimeout(800);
-        
-        // Verify the device is selected (has 'selected' class)
-        const firstDevice = deviceItems1.first();
-        const classAttr = await firstDevice.getAttribute('class');
-        console.log('Device classes:', classAttr);
-        expect(classAttr).toContain('selected');
-        
-        // Client 1's text box should now be enabled
-        const textarea1 = page1.locator('.shared-textarea');
-        const isEnabled = (await textarea1.getAttribute('aria-disabled')) === 'false';
-        console.log('Text area enabled:', isEnabled);
-        
-        if (isEnabled) {
-          // Type some text on Client 1
-          const testText = 'Hello from Client 1! 你好！';
-          await textarea1.fill(testText);
-          console.log('Client 1 typed:', testText);
-          
-          // Check character count updated
-          const charCount1 = page1.locator('.char-count');
-          const countText = await charCount1.textContent();
-          expect(countText).toContain(String(testText.length));
-          console.log('✓ Character count updated');
-        } else {
-          console.log('Text area not enabled - checking why...');
-          // Take screenshot for debugging
-          await page1.screenshot({ path: '/tmp/test-debug.png' });
-        }
-      }
-      
-      console.log('✓ Two-client sync test completed');
-      
+
+      // Public mode default: no devices are discovered or broadcast.
+      expect(await page1.locator('.device-list h3').textContent()).toContain('Connected Devices (0)');
+      expect(await page2.locator('.device-list h3').textContent()).toContain('Connected Devices (0)');
+      await page1.click('button:has-text("Refresh")');
+      await page2.click('button:has-text("Refresh")');
+      await page1.waitForTimeout(500);
+      await page2.waitForTimeout(500);
+      expect(await page1.locator('.device-item').count()).toBe(0);
+      expect(await page2.locator('.device-item').count()).toBe(0);
+
+      // Pair through the server-issued one-time code.
+      await page2.locator('.short-code-section .generate-btn').click();
+      await page2.waitForSelector('.short-code-display strong', { timeout: 5000 });
+      const code = ((await page2.locator('.short-code-display strong').textContent()) || '').trim();
+      expect(code).toMatch(/^[A-Z2-7]{6}-[A-Z2-7]{2}$/);
+
+      await page1.locator('.short-code-section .enter-code-btn').click();
+      await page1.locator('.short-code-input').fill(code);
+      await page1.locator('.connect-btn').click();
+      await page1.waitForSelector('.connected-device', { timeout: 10000 });
+      await page2.waitForSelector('.connected-device', { timeout: 10000 });
+
+      const textarea1 = page1.locator('.shared-textarea');
+      await expect(textarea1).toHaveAttribute('aria-disabled', 'false');
+      const testText = 'Hello from Client 1! 你好！';
+      await textarea1.fill(testText);
+      await page2.waitForFunction(
+        (text) => {
+          const editor = document.querySelector('.shared-textarea') as HTMLElement | null;
+          return !!editor && (editor.innerText || '').includes(text);
+        },
+        testText,
+        { timeout: 8000 }
+      );
+      const countText = await page1.locator('.char-count').textContent();
+      expect(countText).toContain(String(testText.length));
+
+      const reply = 'Reply from Client 2';
+      await page2.locator('.shared-textarea').fill(reply);
+      await page1.waitForFunction(
+        (text) => {
+          const editor = document.querySelector('.shared-textarea') as HTMLElement | null;
+          return !!editor && (editor.innerText || '').includes(text);
+        },
+        reply,
+        { timeout: 8000 }
+      );
     } finally {
       await context1.close();
       await context2.close();
@@ -192,7 +169,9 @@ test.describe('Shared TextBox - Relay Mode Two-Client Sync', () => {
   });
 
   test('should clear text on both clients when clear button clicked', async () => {
-    const browser = await chromium.launch();
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
+    });
     const context1 = await browser.newContext();
     const page1 = await context1.newPage();
     
