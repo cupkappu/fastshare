@@ -168,46 +168,63 @@ test.describe('Shared TextBox - Relay Mode Two-Client Sync', () => {
     }
   });
 
-  test('should clear text on both clients when clear button clicked', async () => {
+  test('should clear paired text on both clients when clear button clicked', async () => {
+    test.setTimeout(45000);
     const browser = await chromium.launch({
       executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
     });
     const context1 = await browser.newContext();
+    const context2 = await browser.newContext();
     const page1 = await context1.newPage();
-    
+    const page2 = await context2.newPage();
+
     try {
       await page1.goto('/');
-      await page1.waitForSelector('.shared-text-box', { timeout: 10000 });
-      
-      // Wait for device list and select a device if available
-      await page1.waitForTimeout(2000);
-      const deviceItems = page1.locator('.device-item');
-      const count = await deviceItems.count();
-      
-      if (count > 0) {
-        await deviceItems.first().click();
-        await page1.waitForTimeout(500);
-        
-        const textarea = page1.locator('.shared-textarea');
-        await textarea.fill('Test text to be cleared');
-        
-        // Click clear button
-        await page1.click('.clear-btn');
-        
-        // Check text is cleared
-        await expect(textarea).toHaveText('');
-        
-        // Check character count reset
-        const charCount = page1.locator('.char-count');
-        await expect(charCount).toHaveText('0 字符');
-        
-        console.log('✓ Clear button works correctly');
-      } else {
-        console.log('⚠ No devices found - skipping clear test');
-      }
-      
+      await page2.goto('/');
+      await page1.waitForSelector('h1', { timeout: 10000 });
+      await page2.waitForSelector('h1', { timeout: 10000 });
+      await page1.waitForTimeout(1500);
+      await page2.waitForTimeout(1500);
+
+      await page2.locator('.short-code-section .generate-btn').click();
+      await page2.waitForSelector('.short-code-display strong', { timeout: 5000 });
+      const code = ((await page2.locator('.short-code-display strong').textContent()) || '').trim();
+      expect(code).toMatch(/^[A-Z2-7]{6}-[A-Z2-7]{2}$/);
+
+      await page1.locator('.short-code-section .enter-code-btn').click();
+      await page1.locator('.short-code-input').fill(code);
+      await page1.locator('.connect-btn').click();
+      await page1.waitForSelector('.connected-device', { timeout: 10000 });
+      await page2.waitForSelector('.connected-device', { timeout: 10000 });
+
+      const textarea1 = page1.locator('.shared-textarea');
+      const testText = 'Test text to be cleared';
+      await textarea1.fill(testText);
+      await page2.waitForFunction(
+        (text) => {
+          const editor = document.querySelector('.shared-textarea') as HTMLElement | null;
+          return !!editor && (editor.innerText || '').includes(text);
+        },
+        testText,
+        { timeout: 8000 }
+      );
+      await expect(page1.locator('.char-count')).toContainText(String(testText.length));
+      await expect(page2.locator('.char-count')).toContainText(String(testText.length));
+
+      await page1.click('.clear-btn');
+      await page1.waitForFunction(() => {
+        const editor = document.querySelector('.shared-textarea') as HTMLElement | null;
+        return !!editor && (editor.innerText || '').trim().length === 0;
+      });
+      await page2.waitForFunction(() => {
+        const editor = document.querySelector('.shared-textarea') as HTMLElement | null;
+        return !!editor && (editor.innerText || '').trim().length === 0;
+      });
+      await expect(page1.locator('.char-count')).toHaveText('0 字符');
+      await expect(page2.locator('.char-count')).toHaveText('0 字符');
     } finally {
       await context1.close();
+      await context2.close();
       await browser.close();
     }
   });

@@ -83,14 +83,23 @@ async function main() {
     }
     console.log('✓ Public mode defaults: discovery disabled');
 
+    const deviceIds = {};
     for (const [client, id, name] of [
       [a, 'smoke-a', 'Smoke A'],
       [b, 'smoke-b', 'Smoke B'],
       [c, 'smoke-c', 'Smoke C'],
     ]) {
       client.send('register', { deviceId: id, displayName: name });
-      await client.waitFor('register-ack');
+      const ack = await client.waitFor('register-ack');
+      if (!/^peer-[a-f0-9]{24}$/.test(ack.payload.deviceId || '')) {
+        throw new Error('Server did not assign a random opaque deviceId');
+      }
+      if (ack.payload.deviceId === id) {
+        throw new Error('Client-supplied deviceId was accepted as identity');
+      }
+      deviceIds[id] = ack.payload.deviceId;
     }
+    const [idA, idB, idC] = [deviceIds['smoke-a'], deviceIds['smoke-b'], deviceIds['smoke-c']];
     await sleep(150);
     a.send('discover', {});
     const list = await a.waitFor('device-list');
@@ -111,8 +120,8 @@ async function main() {
 
     c.send('offer', {
       sessionId: 'unpaired',
-      from: 'smoke-c',
-      to: 'smoke-a',
+      from: idC,
+      to: idA,
       sdp: { type: 'offer', sdp: 'v=0' },
     });
     const unpairedError = await c.waitFor('error');
@@ -131,8 +140,8 @@ async function main() {
 
     b.send('offer', {
       sessionId: verified.payload.sessionId,
-      from: 'smoke-c',
-      to: 'smoke-a',
+      from: idC,
+      to: idA,
       sdp: { type: 'offer', sdp: 'v=forged' },
     });
     const forged = await b.waitFor('error');
@@ -143,8 +152,8 @@ async function main() {
 
     a.send('peer-disconnect', {
       sessionId: verified.payload.sessionId,
-      from: 'smoke-a',
-      to: 'smoke-b',
+      from: idA,
+      to: idB,
     });
     const disconnect = await b.waitFor('peer-disconnect');
     if (disconnect.payload.sessionId !== verified.payload.sessionId) {

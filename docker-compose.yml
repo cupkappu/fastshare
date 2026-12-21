@@ -8,9 +8,12 @@
 #      docker compose up -d
 #
 # Default posture is PUBLIC_MODE (pairing-code only, no discovery/broadcast).
-# TRUSTED_LAN_DISCOVERY=true is an explicit trusted-LAN opt-in; never enable it
-# on an internet-facing deployment. Put outer authentication/TLS in front of the
-# whole origin (including /signal and /ws) when exposing FastShare remotely.
+# PUBLIC_MODE=true/UNSET + TRUSTED_LAN_DISCOVERY=true is a conflict and the
+# server refuses to start; trusted-LAN discovery requires both
+# PUBLIC_MODE=false and TRUSTED_LAN_DISCOVERY=true on an isolated trusted LAN.
+# Never enable discovery on an internet-facing deployment. Put outer
+# authentication/TLS in front of the whole origin (including /signal and /ws)
+# when exposing FastShare remotely; never use proxy headers as identity.
 
 services:
   fastshare:

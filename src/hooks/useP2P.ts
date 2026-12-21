@@ -345,9 +345,14 @@ export function useP2P(): UseP2PReturn {
           break;
         case 'register-ack': {
           const payload = message.payload as {
+            deviceId?: string;
             discoveryEnabled?: boolean;
             pairing?: PairingConfig;
           };
+          if (typeof payload?.deviceId === 'string') {
+            deviceIdRef.current = payload.deviceId;
+            localStorage.setItem('p2p-device-id', payload.deviceId);
+          }
           if (payload?.pairing) {
             applyServerConfig({
               publicMode: serverConfigRef.current.publicMode,

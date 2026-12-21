@@ -77,6 +77,12 @@ class WSClient {
           if (message.type === 'hello') {
             self.serverConfig = message.payload as ServerHelloPayload;
           }
+          if (message.type === 'registered') {
+            const payload = message.payload as { deviceId?: unknown };
+            if (typeof payload?.deviceId === 'string') {
+              self.deviceId = payload.deviceId;
+            }
+          }
           self.messageHandlers.forEach(function (handler) {
             handler(message);
           });

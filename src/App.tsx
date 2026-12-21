@@ -128,10 +128,23 @@ export default function App() {
       );
     }) as EventListener;
 
+    const handleTransferFailed = ((event: CustomEvent) => {
+      const { transferId, fileName, error: failure } = event.detail;
+      setTransfers((prev) =>
+        prev.map((t) =>
+          t.transferId === transferId ||
+          (fileName && t.fileName === fileName && t.status === 'transferring')
+            ? { ...t, status: 'error', error: failure || 'Transfer failed' }
+            : t
+        )
+      );
+    }) as EventListener;
+
     window.addEventListener('file-incoming', handleFileIncoming);
     window.addEventListener('file-progress', handleFileProgress);
     window.addEventListener('file-complete', handleFileComplete);
     window.addEventListener('file-failed', handleFileFailed);
+    window.addEventListener('transfer-failed', handleTransferFailed);
 
     const handleLocalTextUpdate = ((event: CustomEvent) => {
       const { content } = event.detail;
@@ -149,6 +162,7 @@ export default function App() {
       window.removeEventListener('file-progress', handleFileProgress);
       window.removeEventListener('file-complete', handleFileComplete);
       window.removeEventListener('file-failed', handleFileFailed);
+      window.removeEventListener('transfer-failed', handleTransferFailed);
       window.removeEventListener('local-text-update', handleLocalTextUpdate);
     };
   }, [sendText, sendRelayText, mode]);

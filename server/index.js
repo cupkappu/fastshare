@@ -29,7 +29,7 @@ const MAX_RELAY_FILE_SIZE = 512 * 1024 * 1024;
 const MAX_RELAY_CHUNK_BASE64 = 200 * 1024;
 const MAX_RELAY_CHUNK_BYTES = 128 * 1024;
 const MAX_RELAY_TEXT_BYTES = 1_500_000;
-const TRANSFER_IDLE_TTL_MS = 5 * 60 * 1000;
+const DEFAULT_TRANSFER_IDLE_TTL_MS = 5 * 60 * 1000;
 const MAX_TRANSFERS_PER_SESSION = 16;
 const CODE_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 const CODE_PATTERN = /^[A-Z2-7]{6}-[A-Z2-7]{2}$/;
@@ -79,13 +79,20 @@ function parseBoundedInt(value, fallback, min, max) {
 export function loadConfig(env = process.env) {
   const trustedLanRequested = parseBoolean(env.TRUSTED_LAN_DISCOVERY, false);
   const publicModeRequested = parseBoolean(env.PUBLIC_MODE, true);
-  // Fail closed: LAN discovery is enabled only by the explicit trusted flag.
-  // PUBLIC_MODE=false alone never enables discovery.
-  const discoveryEnabled = trustedLanRequested;
+  if (trustedLanRequested && publicModeRequested) {
+    throw new Error(
+      'Conflicting configuration: PUBLIC_MODE=true (or default) cannot be combined with TRUSTED_LAN_DISCOVERY=true; set PUBLIC_MODE=false explicitly to opt into trusted LAN discovery'
+    );
+  }
+  // Fail closed: trusted LAN discovery requires both explicit opt-ins
+  // (TRUSTED_LAN_DISCOVERY=true and PUBLIC_MODE=false).
+  const discoveryEnabled = trustedLanRequested && publicModeRequested === false;
   const publicMode = !discoveryEnabled;
   const pairingTtlSeconds = parseBoundedInt(env.PAIRING_CODE_TTL_SECONDS, 120, 1, 300);
   const maxAttempts = parseBoundedInt(env.PAIRING_CODE_MAX_ATTEMPTS, 5, 1, 10);
   const verifyWindowSeconds = parseBoundedInt(env.PAIRING_VERIFY_WINDOW_SECONDS, 60, 10, 600);
+  const transferIdleTtlSeconds = parseBoundedInt(env.RELAY_TRANSFER_IDLE_TTL_SECONDS, 300, 1, 3600);
+  const pruneIntervalMs = parseBoundedInt(env.TRANSFER_PRUNE_INTERVAL_MS, 2000, 100, 60000);
   return {
     publicMode,
     discoveryEnabled,
@@ -95,11 +102,16 @@ export function loadConfig(env = process.env) {
       maxAttempts,
       verifyWindowMs: verifyWindowSeconds * 1000,
     },
+    relayTransferIdleTtlMs: transferIdleTtlSeconds * 1000,
+    pruneIntervalMs,
   };
 }
 
 function sha256Hex(value) {
   return crypto.createHash('sha256').update(value).digest('hex');
+}
+function generateServerDeviceId() {
+  return `peer-${crypto.randomBytes(12).toString('hex')}`;
 }
 
 function generateShortCodeValue() {
@@ -178,6 +190,9 @@ export class FileTransferServer {
     this.publicMode = this.config.publicMode;
     this.discoveryEnabled = this.config.discoveryEnabled;
     this.pairing = this.config.pairing;
+    this.transferIdleTtlMs =
+      this.config.relayTransferIdleTtlMs ?? DEFAULT_TRANSFER_IDLE_TTL_MS;
+    this.pruneIntervalMs = this.config.pruneIntervalMs ?? 2000;
     this.server = createServer((req, res) => this.handleHttp(req, res));
     this.wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD });
     this.connections = new Map();
@@ -186,6 +201,7 @@ export class FileTransferServer {
     this.deviceIndexes = { signal: new Map(), relay: new Map() };
     this.codesByHash = new Map();
     this.usedCodeHashes = new Map();
+    this.failedCodeAttempts = new Map();
     this.sessions = new Map();
 
     this.server.on('upgrade', (request, socket, head) => {
@@ -205,7 +221,7 @@ export class FileTransferServer {
       }
     });
 
-    this.pruneTimer = setInterval(() => this.pruneExpired(), 2000);
+    this.pruneTimer = setInterval(() => this.pruneExpired(), this.pruneIntervalMs);
     this.pruneTimer.unref?.();
     if (!this.config.publicModeRequested && !this.discoveryEnabled) {
       logger.warn(
@@ -427,45 +443,35 @@ export class FileTransferServer {
   }
 
   handleRegister(conn, payload) {
+    if (conn.registered) {
+      this.sendError(conn, 'ALREADY_REGISTERED', 'Connection is already registered', 'register');
+      return;
+    }
     const rawName =
       payload.displayName ??
       payload.name ??
       `${payload.browser || 'Unknown'} (${payload.os || 'Unknown'})`;
     const displayName = sanitizeDisplayName(rawName);
 
-    let deviceId = payload.deviceId;
-    if (deviceId === undefined || deviceId === null || deviceId === '') {
-      deviceId = `peer-${crypto.randomBytes(6).toString('hex')}`;
-    }
-    if (typeof deviceId !== 'string' || !DEVICE_ID_PATTERN.test(deviceId)) {
-      this.sendError(conn, 'INVALID_FORMAT', 'Invalid deviceId', 'register');
-      return;
-    }
-
-    const index = this.deviceIndexes[conn.endpoint];
-    const ownerOfId = index.get(deviceId);
-    if (ownerOfId && ownerOfId !== conn) {
-      this.sendError(conn, 'DEVICE_ID_IN_USE', 'Device ID is already registered', 'register');
-      return;
-    }
-    if (conn.registered && conn.deviceId && conn.deviceId !== deviceId) {
-      if (index.get(conn.deviceId) === conn) {
-        index.delete(conn.deviceId);
-      }
-    }
-
+    // Client-supplied device IDs are ignored: an unpaired connection must not
+    // be able to probe IDs, claim/squat an ID, or block a real device's
+    // registration. Every connection gets a server-random opaque ID.
+    const deviceId = generateServerDeviceId();
     conn.registered = true;
     conn.displayName = displayName;
     conn.deviceId = deviceId;
     conn.capabilities = Array.isArray(payload.capabilities)
       ? payload.capabilities.filter((item) => typeof item === 'string').slice(0, 8)
       : [];
-    index.set(deviceId, conn);
+    if (this.discoveryEnabled) {
+      this.deviceIndexes[conn.endpoint].set(deviceId, conn);
+    }
 
     this.send(conn.ws, {
       type: conn.endpoint === 'signal' ? 'register-ack' : 'registered',
       payload: {
         name: conn.displayName,
+        deviceId: conn.deviceId,
         publicMode: this.publicMode,
         discoveryEnabled: this.discoveryEnabled,
         pairing: {
@@ -592,7 +598,11 @@ export class FileTransferServer {
     for (let attempt = 0; attempt < 8; attempt += 1) {
       const candidate = generateShortCodeValue();
       const candidateHash = sha256Hex(candidate);
-      if (this.codesByHash.has(candidateHash) || this.usedCodeHashes.has(candidateHash)) {
+      if (
+        this.codesByHash.has(candidateHash) ||
+        this.usedCodeHashes.has(candidateHash) ||
+        this.failedCodeAttempts.has(candidateHash)
+      ) {
         continue;
       }
       code = candidate;
@@ -611,8 +621,6 @@ export class FileTransferServer {
       endpoint: conn.endpoint,
       createdAt: now,
       expiresAt,
-      attempts: 0,
-      maxAttempts: this.pairing.maxAttempts,
     };
     this.codesByHash.set(hash, entry);
     conn.activeCodeHash = hash;
@@ -627,6 +635,56 @@ export class FileTransferServer {
       },
     });
     logger.info('One-time pairing code issued', { endpoint: conn.endpoint });
+  }
+
+  getCodeFailureRecord(hash, now) {
+    const record = this.failedCodeAttempts.get(hash);
+    if (!record) {
+      return null;
+    }
+    if (record.expiresAt <= now) {
+      this.failedCodeAttempts.delete(hash);
+      return null;
+    }
+    return record;
+  }
+
+  recordCodeFailure(hash, burnUntil, now) {
+    let record = this.getCodeFailureRecord(hash, now);
+    if (!record) {
+      record = {
+        failures: 0,
+        expiresAt: now + this.pairing.verifyWindowMs,
+        burned: false,
+      };
+      this.failedCodeAttempts.set(hash, record);
+    }
+    record.failures += 1;
+    if (burnUntil && burnUntil > record.expiresAt) {
+      record.expiresAt = burnUntil;
+    }
+    if (record.failures >= this.pairing.maxAttempts) {
+      record.burned = true;
+    }
+    return record;
+  }
+
+  failCodeVerification(conn, entry, hash, burnUntil, now, code, message) {
+    const record = this.recordCodeFailure(hash, burnUntil, now);
+    if (record.burned) {
+      if (entry) {
+        this.removeCodeEntry(entry);
+      }
+      this.sendError(
+        conn,
+        'MAX_ATTEMPTS_REACHED',
+        'Max verification attempts reached',
+        'verify-short-code'
+      );
+      return true;
+    }
+    this.sendError(conn, code, message, 'verify-short-code');
+    return false;
   }
 
   handleVerifyShortCode(conn, payload) {
@@ -660,32 +718,8 @@ export class FileTransferServer {
     }
     const hash = sha256Hex(code);
 
-    const usedUntil = this.usedCodeHashes.get(hash);
-    if (usedUntil !== undefined) {
-      if (usedUntil > now) {
-        this.sendError(conn, 'SHORT_CODE_USED', 'Short code has already been used', 'verify-short-code');
-        return;
-      }
-      this.usedCodeHashes.delete(hash);
-    }
-
-    const entry = this.codesByHash.get(hash);
-    if (!entry || entry.endpoint !== conn.endpoint) {
-      this.sendError(conn, 'SHORT_CODE_INVALID', 'Short code not found', 'verify-short-code');
-      return;
-    }
-
-    if (now >= entry.expiresAt) {
-      this.removeCodeEntry(entry);
-      this.sendError(conn, 'SHORT_CODE_EXPIRED', 'Short code has expired', 'verify-short-code');
-      return;
-    }
-    if (entry.owner === conn) {
-      this.sendError(conn, 'CANNOT_PAIR_SELF', 'Cannot pair with your own code', 'verify-short-code');
-      return;
-    }
-    if (entry.attempts >= entry.maxAttempts) {
-      this.removeCodeEntry(entry);
+    const existingFailure = this.getCodeFailureRecord(hash, now);
+    if (existingFailure?.burned) {
       this.sendError(
         conn,
         'MAX_ATTEMPTS_REACHED',
@@ -694,16 +728,77 @@ export class FileTransferServer {
       );
       return;
     }
-    entry.attempts += 1;
 
+    const usedUntil = this.usedCodeHashes.get(hash);
+    if (usedUntil !== undefined) {
+      if (usedUntil > now) {
+        this.failCodeVerification(
+          conn,
+          null,
+          hash,
+          usedUntil,
+          now,
+          'SHORT_CODE_USED',
+          'Short code has already been used'
+        );
+        return;
+      }
+      this.usedCodeHashes.delete(hash);
+    }
+
+    const entry = this.codesByHash.get(hash);
+    if (!entry || entry.endpoint !== conn.endpoint) {
+      this.failCodeVerification(
+        conn,
+        null,
+        hash,
+        now + this.pairing.verifyWindowMs,
+        now,
+        'SHORT_CODE_INVALID',
+        'Short code not found'
+      );
+      return;
+    }
+
+    if (now >= entry.expiresAt) {
+      this.failCodeVerification(
+        conn,
+        entry,
+        hash,
+        now + this.pairing.verifyWindowMs,
+        now,
+        'SHORT_CODE_EXPIRED',
+        'Short code has expired'
+      );
+      return;
+    }
+    if (entry.owner === conn) {
+      this.failCodeVerification(
+        conn,
+        entry,
+        hash,
+        entry.expiresAt,
+        now,
+        'CANNOT_PAIR_SELF',
+        'Cannot pair with your own code'
+      );
+      return;
+    }
     if (
       !entry.owner.registered ||
       entry.owner.ws.readyState !== WebSocket.OPEN ||
       entry.owner.session ||
       entry.owner.endpoint !== conn.endpoint
     ) {
-      this.removeCodeEntry(entry);
-      this.sendError(conn, 'SHORT_CODE_INVALID', 'Short code not found', 'verify-short-code');
+      this.failCodeVerification(
+        conn,
+        entry,
+        hash,
+        entry.expiresAt,
+        now,
+        'SHORT_CODE_INVALID',
+        'Short code not found'
+      );
       return;
     }
 
@@ -1041,6 +1136,7 @@ export class FileTransferServer {
       totalChunks: null,
       receivedBytes: 0,
       createdAt: Date.now(),
+      lastActivityAt: Date.now(),
     };
     session.transfers.set(transferId, transfer);
     this.send(peer.ws, {
@@ -1077,6 +1173,7 @@ export class FileTransferServer {
       this.sendError(conn, 'FORBIDDEN_TRANSFER', 'Transfer does not belong to this sender', originalType);
       return null;
     }
+    transfer.lastActivityAt = Date.now();
     return transfer;
   }
 
@@ -1339,7 +1436,7 @@ export class FileTransferServer {
       this.endSession(conn.session, 'peer-disconnected', { notify: true, exclude: conn });
     }
     this.revokeActiveCodeFor(conn);
-    if (conn.registered && conn.deviceId) {
+    if (this.discoveryEnabled && conn.registered && conn.deviceId) {
       const index = this.deviceIndexes[conn.endpoint];
       if (index.get(conn.deviceId) === conn) {
         index.delete(conn.deviceId);
@@ -1359,7 +1456,7 @@ export class FileTransferServer {
   pruneExpired() {
     const now = Date.now();
     for (const [hash, entry] of this.codesByHash.entries()) {
-      if (now >= entry.expiresAt) {
+      if (now > entry.expiresAt + this.pairing.verifyWindowMs) {
         this.removeCodeEntry(entry);
       }
     }
@@ -1368,9 +1465,15 @@ export class FileTransferServer {
         this.usedCodeHashes.delete(hash);
       }
     }
+    for (const [hash, record] of this.failedCodeAttempts.entries()) {
+      if (record.expiresAt <= now) {
+        this.failedCodeAttempts.delete(hash);
+      }
+    }
     for (const session of this.sessions.values()) {
       for (const [transferId, transfer] of session.transfers.entries()) {
-        if (now - transfer.createdAt > TRANSFER_IDLE_TTL_MS) {
+        const lastActivity = transfer.lastActivityAt ?? transfer.createdAt;
+        if (now - lastActivity > this.transferIdleTtlMs) {
           session.transfers.delete(transferId);
         }
       }
@@ -1419,6 +1522,7 @@ export class FileTransferServer {
     this.deviceIndexes.relay.clear();
     this.codesByHash.clear();
     this.usedCodeHashes.clear();
+    this.failedCodeAttempts.clear();
     this.sessions.clear();
     logger.info('Server stopped');
   }
@@ -1426,6 +1530,11 @@ export class FileTransferServer {
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const server = new FileTransferServer();
-  server.start();
+  try {
+    const server = new FileTransferServer();
+    server.start();
+  } catch (error) {
+    logger.error('Invalid configuration:', error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  }
 }
