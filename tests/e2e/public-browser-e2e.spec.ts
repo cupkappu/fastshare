@@ -89,6 +89,12 @@ function installProbes(): void {
   target.__pcs = [];
   target.__channels = [];
   target.__appEvents = [];
+  target.__p2pDropBinaryAfterFirst = false;
+  target.__p2pBinaryAllowed = 0;
+  target.__p2pDroppedBinary = 0;
+  target.__relayDropFileChunksAfterFirst = false;
+  target.__relayFileChunksSeen = 0;
+  target.__relayDroppedChunks = 0;
 
   const NativeWebSocket = window.WebSocket;
   class TrackedWebSocket extends NativeWebSocket {
@@ -119,6 +125,33 @@ function installProbes(): void {
     }
   }
   window.WebSocket = TrackedWebSocket as unknown as typeof WebSocket;
+  const nativeWebSocketSend = NativeWebSocket.prototype.send;
+  NativeWebSocket.prototype.send = function sendWithRelayDrop(
+    this: WebSocket,
+    data: string | ArrayBufferLike | Blob | ArrayBufferView
+  ) {
+    if (typeof data === 'string' && target.__relayDropFileChunksAfterFirst === true) {
+      try {
+        const parsed = JSON.parse(data) as { type?: string };
+        if (parsed?.type === 'file-chunk') {
+          const seen =
+            typeof target.__relayFileChunksSeen === 'number' ? target.__relayFileChunksSeen : 0;
+          if (seen >= 1) {
+            const dropped =
+              typeof target.__relayDroppedChunks === 'number'
+                ? target.__relayDroppedChunks
+                : 0;
+            target.__relayDroppedChunks = dropped + 1;
+            return;
+          }
+          target.__relayFileChunksSeen = seen + 1;
+        }
+      } catch {
+        // Non-JSON frames pass through unchanged.
+      }
+    }
+    return nativeWebSocketSend.call(this, data);
+  };
 
   const NativePeerConnection = window.RTCPeerConnection;
   const trackChannel = (channel: RTCDataChannel) => {
@@ -137,6 +170,24 @@ function installProbes(): void {
     }
   }
   window.RTCPeerConnection = TrackedPeerConnection as unknown as typeof RTCPeerConnection;
+  const nativeChannelSend = RTCDataChannel.prototype.send;
+  RTCDataChannel.prototype.send = function sendWithOptionalBinaryDrop(
+    this: RTCDataChannel,
+    data: string | Blob | ArrayBuffer | ArrayBufferView
+  ) {
+    if (data instanceof ArrayBuffer && target.__p2pDropBinaryAfterFirst === true) {
+      const allowed =
+        typeof target.__p2pBinaryAllowed === 'number' ? target.__p2pBinaryAllowed : 0;
+      if (allowed >= 1) {
+        const dropped =
+          typeof target.__p2pDroppedBinary === 'number' ? target.__p2pDroppedBinary : 0;
+        target.__p2pDroppedBinary = dropped + 1;
+        return;
+      }
+      target.__p2pBinaryAllowed = allowed + 1;
+    }
+    return nativeChannelSend.call(this, data);
+  };
 
   for (const eventType of [
     'text-update',
@@ -188,9 +239,13 @@ async function waitRegistered(page: Page, endpointMessage: 'register-ack' | 'reg
   await page.waitForFunction(
     (type) => {
       const incoming = ((window as any).__incoming || []) as Array<{ type: string }>;
+      const p2pId = localStorage.getItem('p2p-device-id') || '';
+      const relayId = localStorage.getItem('fastshare-relay-device-id') || '';
       return (
         incoming.some((message) => message.type === 'hello') &&
-        incoming.some((message) => message.type === type)
+        incoming.some((message) => message.type === type) &&
+        /^peer-[a-f0-9]{24}$/.test(p2pId) &&
+        /^peer-[a-f0-9]{24}$/.test(relayId)
       );
     },
     endpointMessage,
@@ -872,6 +927,115 @@ test.describe('Browser acceptance: public mode A/B/C pairing, transfers, reconne
       expect.soft(reconnectFile.bytesEqual).toBe(true);
       await attachScreenshot(a.page, testInfo, 'public-p2p-reconnected.png');
 
+      // Partial incoming P2P transfer must not remain "transferring" after disconnect.
+      await a.page.evaluate(() => {
+        const w = window as unknown as Record<string, unknown>;
+        w.__p2pDropBinaryAfterFirst = true;
+        w.__p2pBinaryAllowed = 0;
+        w.__p2pDroppedBinary = 0;
+      });
+      const partialP2PName = 'public-p2p-partial-disconnect.bin';
+      await a.page.locator('.file-selector input[type=file]').setInputFiles({
+        name: partialP2PName,
+        mimeType: 'application/octet-stream',
+        buffer: makeBytes(256 * 1024, 0x7777),
+      });
+      await b.page.waitForFunction(
+        (name) => {
+          const item = Array.from(document.querySelectorAll('.transfer-item')).find((element) =>
+            (element.textContent || '').includes(name)
+          );
+          if (!item) {
+            return false;
+          }
+          const status = item.querySelector('.progress-text')?.textContent?.trim() || '';
+          const match = /^(\d+)%$/.exec(status);
+          if (!match) {
+            return false;
+          }
+          const percent = Number.parseInt(match[1], 10);
+          return percent > 0 && percent < 100;
+        },
+        partialP2PName,
+        { timeout: 12000 }
+      );
+      await a.page.waitForFunction(
+        () => ((window as any).__p2pDroppedBinary || 0) > 0,
+        undefined,
+        { timeout: 12000 }
+      );
+      const partialBeforeB = (await readUiState(b.page)).transfers.find(
+        (item) => item.name === partialP2PName
+      );
+      expect.soft(partialBeforeB?.status).toMatch(/^\d+%$/);
+      const partialPercent = Number.parseInt(partialBeforeB?.status || '0', 10);
+      expect.soft(partialPercent).toBeGreaterThan(0);
+      expect.soft(partialPercent).toBeLessThan(50);
+      const droppedBinary = await a.page.evaluate(
+        () => ((window as any).__p2pDroppedBinary || 0) as number
+      );
+      expect.soft(droppedBinary).toBeGreaterThan(0);
+      await attachScreenshot(b.page, testInfo, 'public-p2p-partial-transferring.png');
+
+      await clickPageDisconnect(a.page);
+      await waitDisconnectedUi(a, b);
+      await Promise.all([waitForClosedTransport(a.page), waitForClosedTransport(b.page)]);
+      await Promise.all([
+        a.page.waitForFunction(
+          (name) => {
+            const item = Array.from(document.querySelectorAll('.transfer-item')).find((element) =>
+              (element.textContent || '').includes(name)
+            );
+            return !!item && /Error/.test(item.textContent || '');
+          },
+          partialP2PName,
+          { timeout: 8000 }
+        ),
+        b.page.waitForFunction(
+          (name) => {
+            const item = Array.from(document.querySelectorAll('.transfer-item')).find((element) =>
+              (element.textContent || '').includes(name)
+            );
+            return !!item && /Error/.test(item.textContent || '');
+          },
+          partialP2PName,
+          { timeout: 8000 }
+        ),
+      ]);
+      const partialAfterA = (await readUiState(a.page)).transfers.find(
+        (item) => item.name === partialP2PName
+      );
+      const partialAfterB = (await readUiState(b.page)).transfers.find(
+        (item) => item.name === partialP2PName
+      );
+      expect.soft(partialAfterA?.status).toBe('Error');
+      expect.soft(partialAfterB?.status).toBe('Error');
+      expect.soft(partialAfterA?.error).toContain('Connection closed');
+      expect.soft(partialAfterB?.error).toContain('Connection closed');
+      expect
+        .soft((await readUiState(a.page)).transfers.filter((item) => /^\d+%$/.test(item.status)))
+        .toHaveLength(0);
+      expect
+        .soft((await readUiState(b.page)).transfers.filter((item) => /^\d+%$/.test(item.status)))
+        .toHaveLength(0);
+      await attachScreenshot(b.page, testInfo, 'public-p2p-partial-disconnect.png');
+      testInfo.annotations.push({
+        type: 'p2p-partial-transfer-disconnect',
+        description: JSON.stringify({
+          receiverStatusBeforeDisconnect: partialBeforeB?.status,
+          receiverPercentBeforeDisconnect: partialPercent,
+          droppedBinaryChunks: droppedBinary,
+          receiverStatusAfterDisconnect: partialAfterB?.status,
+          receiverErrorAfterDisconnect: partialAfterB?.error,
+          senderStatusAfterDisconnect: partialAfterA?.status,
+          noTransferringItemsRemain: true,
+        }),
+      });
+      await a.page.evaluate(() => {
+        const w = window as unknown as Record<string, unknown>;
+        w.__p2pDropBinaryAfterFirst = false;
+      });
+
       testInfo.annotations.push({
         type: 'p2p-disconnect-reconnect',
         description: JSON.stringify({
@@ -1022,6 +1186,93 @@ test.describe('Browser acceptance: public mode A/B/C pairing, transfers, reconne
       expect.soft(reconnectFile.bytesEqual).toBe(true);
       await attachScreenshot(b.page, testInfo, 'public-relay-reconnected.png');
 
+
+      // Partial incoming Relay transfer must not remain "transferring" after disconnect.
+      await a.page.evaluate(() => {
+        const w = window as unknown as Record<string, unknown>;
+        w.__relayDropFileChunksAfterFirst = true;
+        w.__relayFileChunksSeen = 0;
+        w.__relayDroppedChunks = 0;
+      });
+      const partialRelayName = 'public-relay-partial-disconnect.bin';
+      await a.page.locator('.file-selector input[type=file]').setInputFiles({
+        name: partialRelayName,
+        mimeType: 'application/octet-stream',
+        buffer: makeBytes(1024 * 1024, 0x8888),
+      });
+      await b.page.waitForFunction(
+        (name) => {
+          const item = Array.from(document.querySelectorAll('.transfer-item')).find((element) =>
+            (element.textContent || '').includes(name)
+          );
+          if (!item) {
+            return false;
+          }
+          const status = item.querySelector('.progress-text')?.textContent?.trim() || '';
+          const match = /^(\d+)%$/.exec(status);
+          if (!match) {
+            return false;
+          }
+          const percent = Number.parseInt(match[1], 10);
+          return percent > 0 && percent < 100;
+        },
+        partialRelayName,
+        { timeout: 12000 }
+      );
+      await a.page.waitForFunction(
+        () => ((window as any).__relayDroppedChunks || 0) > 0,
+        undefined,
+        { timeout: 12000 }
+      );
+      const partialRelayBeforeB = (await readUiState(b.page)).transfers.find(
+        (item) => item.name === partialRelayName
+      );
+      expect.soft(partialRelayBeforeB?.status).toMatch(/^\d+%$/);
+      const partialRelayPercent = Number.parseInt(partialRelayBeforeB?.status || '0', 10);
+      expect.soft(partialRelayPercent).toBeGreaterThan(0);
+      expect.soft(partialRelayPercent).toBeLessThan(50);
+      const droppedRelayChunks = await a.page.evaluate(
+        () => ((window as any).__relayDroppedChunks || 0) as number
+      );
+      expect.soft(droppedRelayChunks).toBeGreaterThan(0);
+      await attachScreenshot(b.page, testInfo, 'public-relay-partial-transferring.png');
+
+      await clickPageDisconnect(a.page);
+      await waitDisconnectedUi(a, b);
+      await b.page.waitForFunction(
+        (name) => {
+          const item = Array.from(document.querySelectorAll('.transfer-item')).find((element) =>
+            (element.textContent || '').includes(name)
+          );
+          return !!item && /Error/.test(item.textContent || '');
+        },
+        partialRelayName,
+        { timeout: 8000 }
+      );
+      const partialRelayAfterB = (await readUiState(b.page)).transfers.find(
+        (item) => item.name === partialRelayName
+      );
+      expect.soft(partialRelayAfterB?.status).toBe('Error');
+      expect.soft(partialRelayAfterB?.error).toContain('Session closed');
+      expect
+        .soft((await readUiState(b.page)).transfers.filter((item) => /^\d+%$/.test(item.status)))
+        .toHaveLength(0);
+      await attachScreenshot(b.page, testInfo, 'public-relay-partial-disconnect.png');
+      testInfo.annotations.push({
+        type: 'relay-partial-transfer-disconnect',
+        description: JSON.stringify({
+          receiverStatusBeforeDisconnect: partialRelayBeforeB?.status,
+          receiverPercentBeforeDisconnect: partialRelayPercent,
+          droppedRelayChunks,
+          receiverStatusAfterDisconnect: partialRelayAfterB?.status,
+          receiverErrorAfterDisconnect: partialRelayAfterB?.error,
+          noTransferringItemsRemain: true,
+        }),
+      });
+      await a.page.evaluate(() => {
+        const w = window as unknown as Record<string, unknown>;
+        w.__relayDropFileChunksAfterFirst = false;
+      });
       testInfo.annotations.push({
         type: 'relay-disconnect-reconnect',
         description: JSON.stringify({

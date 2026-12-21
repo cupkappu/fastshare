@@ -70,14 +70,18 @@ set them in `docker-compose.yml`. Defaults are fail-closed for public use.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `PUBLIC_MODE` | `true` | Default posture: pairing-code only, no discovery/broadcast. `PUBLIC_MODE=false` alone does **not** enable discovery. |
-| `TRUSTED_LAN_DISCOVERY` | `false` | Explicit opt-in for trusted-LAN discovery/list broadcasts and `lan-connect`. Never enable outside a trusted LAN. |
+| `PUBLIC_MODE` | `true` | Default posture: pairing-code only, no discovery/broadcast. `PUBLIC_MODE=false` alone stays public (fail-closed). |
+| `TRUSTED_LAN_DISCOVERY` | `false` | Explicit opt-in for trusted-LAN discovery/list broadcasts and `lan-connect`. Requires `PUBLIC_MODE=false` as well; `PUBLIC_MODE=true` (or unset) + `TRUSTED_LAN_DISCOVERY=true` is a conflict and the server refuses to start. Never enable outside a trusted LAN. |
 | `PAIRING_CODE_TTL_SECONDS` | `120` | Explicit short lifetime for one-time codes; clamped to 1–300 s by the server. |
-| `PAIRING_CODE_MAX_ATTEMPTS` | `5` | Per-code attempt cap and per-connection verification window cap; clamped to 1–10. |
+| `PAIRING_CODE_MAX_ATTEMPTS` | `5` | Clamped 1–10. Caps the per-connection sliding verify window and per-submitted-code failures (wrong/expired/used/self/unavailable); reaching the per-code cap invalidates an active code/burns the submitted code hash. |
 | `PAIRING_VERIFY_WINDOW_SECONDS` | `60` | Sliding window for per-connection verification attempt limiting; clamped to 10–600 s. |
+| `RELAY_TRANSFER_IDLE_TTL_SECONDS` | `300` | Optional relay transfer idle TTL (clamped 1–3600 s), measured from last meta/chunk activity, not creation time. |
+| `TRANSFER_PRUNE_INTERVAL_MS` | `2000` | Optional housekeeping interval for expired codes/transfer idle pruning (clamped 100–60000 ms). |
 | `PORT` / `HOST` | `8459` / `0.0.0.0` | Listening address for HTTP, `/signal`, and relay WebSocket. |
 
-Trusted LAN test configuration (explicit, isolated lab only):
+Trusted LAN test configuration (explicit, isolated lab only; both flags are
+required and any `PUBLIC_MODE=true` + `TRUSTED_LAN_DISCOVERY=true` combination
+refuses startup):
 
 ```bash
 PUBLIC_MODE=false TRUSTED_LAN_DISCOVERY=true npm run server
@@ -202,11 +206,13 @@ LAN, the server restores device-list broadcasts and `lan-connect`:
   transfer errors visibly. Relay transfers validate sequence, declared size,
   sender ownership, and session membership for every meta/chunk/end/cancel event.
 
-## Protocol summary
-
 Both `/signal` and `/ws` begin with `hello` (protocol 2, `publicMode`,
-`discoveryEnabled`, pairing TTL/attempt config). No connection ID or peer
-metadata is sent before pairing.
+`discoveryEnabled`, pairing TTL/attempt config). No peer/connection metadata is
+sent before pairing. After `register`, `register-ack`/`registered` returns only
+the connection's own display name and own server-random opaque `deviceId`;
+client-supplied `deviceId` values are ignored (no probe/conflict oracle and no
+pre-registration squatting). A connection can register only once
+(`ALREADY_REGISTERED`); mid-session re-registration cannot change identity.
 
 - Common: `register`, `generate-short-code`, `verify-short-code`,
   `revoke-short-code`, `lan-connect` (explicit LAN only), `peer-disconnect`,
@@ -225,24 +231,34 @@ and error codes.
 
 ## Security model
 
-- **Server identity**: each socket has an internal server-generated identity.
-  Client-provided `deviceId` is display metadata only; routing/authorization uses
-  the socket's paired session.
+- **Server identity**: each socket gets a server-random opaque ID at
+  registration (`peer-<24 hex>`); client-supplied `deviceId` is ignored, not
+  stored as an index key, and never yields `DEVICE_ID_IN_USE`. Routing and
+  authorization use the socket's paired session; the own server ID is shared
+  with the peer only after pairing (or in explicitly enabled LAN lists).
 - **Pairing code**: generated with `crypto.randomInt`; stored server-side by
   SHA-256 hash only; deleted when consumed/expired/revoked; consumed hashes kept
   only until original expiry to reject replay; never included in logs/errors.
 - **Atomic claim**: verification validates expiry, attempt count, and both
   sockets synchronously before consuming and binding. Concurrent verifies yield
   one session; the loser gets `SHORT_CODE_USED`.
-- **Attempt limiting**: per-connection sliding-window cap and per-code cap;
-  invalid guesses count against the connection limit (no IP needed).
+- **Attempt limiting**: per-connection sliding-window cap counts every verify
+  request (including malformed format). Per-submitted-code failure counting is
+  keyed by the normalized submitted code hash and counts wrong/unknown, expired,
+  already-used, self-pair, and owner-unavailable attempts across connections;
+  reaching the cap removes any active code entry, burns that code hash
+  (`MAX_ATTEMPTS_REACHED` until expiry/window), and prevents pairing. Wrong
+  guesses for other code hashes do not burn a valid code. No IP needed.
 - **Session authorization**: P2P signaling and all relay data/control messages
   require both connections to be paired to the same live session; payload
   `from`/`to`/`sessionId` must match server-known values. The server rewrites
   forwarded `from`/`to` from the authenticated sockets.
 - **Cleanup**: `peer-disconnect`, socket close, and frontend transport failure
   clear both session bindings, active codes, relay transfer maps, and close old
-  RTC/channels/text/file state.
+  RTC/channels/text/file state. In-progress incoming and outgoing transfers are
+  transitioned to a visible `Error` state (`Connection closed` for P2P,
+  `Session closed` for Relay), so no item remains `transferring`/percentage
+  after disconnect or mode switch.
 - **No IP/proxy dependency**: no `remoteAddress`, `X-Forwarded-*`, or proxy
   header is used for auth or rate limits.
 - **No code logging**: server and client log only message/event types, never
@@ -279,6 +295,13 @@ a local temp file for the no-code-log check.
      longer pair.
    - Have B and C attempt the same valid code concurrently; confirm exactly one
      pair succeeds and the other is `SHORT_CODE_USED`; replay from C is rejected.
+   - From C attempt registration with another client's supplied/LAN/local
+     device ID (and a real server ID) and verify no error/oracle, no occupancy,
+     distinct server-issued IDs, and A/B pairing still works. Verify a
+     mid-session `register` is rejected with `ALREADY_REGISTERED`.
+   - Confirm wrong, self, expired, and used-code attempts are counted per
+     submitted code hash: reaching `PAIRING_CODE_MAX_ATTEMPTS` returns
+     `MAX_ATTEMPTS_REACHED` and invalidates/burns that code.
 3. **Paired transfers (P2P and Relay)**
    - Pair A and B via the code in P2P mode; confirm both show connected status and
      remote IDs match each other's localStorage device IDs; C remains
@@ -300,6 +323,8 @@ a local temp file for the no-code-log check.
    - Click Disconnect on A in P2P and Relay mode; confirm both sides show
      Disconnected, old RTC peer connections/data channels report closed, old
      codes are consumed/invalid, and partial transfers disappear/fail visibly.
+     Partial in-progress transfers on both sides must switch to `Error` (no
+     item may remain at a transferring percentage after disconnect).
    - Reconnect with a fresh code; confirm the old session is rejected
      (`NOT_PAIRED` or `FORBIDDEN_SESSION`), new text/file transfer works, and the
      old RTC was closed before the new one opened.
@@ -308,7 +333,11 @@ a local temp file for the no-code-log check.
      TRUSTED_LAN_DISCOVERY=true`; confirm lists/broadcasts appear only on that
      server, clicking a discovered device creates a server session, and forged
      source/messages are still rejected. Verify default public server rejects
-     `lan-connect` with `DISCOVERY_DISABLED`.
+   - Confirm `PUBLIC_MODE=true`/unset + `TRUSTED_LAN_DISCOVERY=true` refuses to
+     start; `PUBLIC_MODE=false` alone stays public; only both explicit flags
+     enable LAN discovery. Verify default public server rejects `lan-connect`
+     with `DISCOVERY_DISABLED`. Note: WebSocket Origin headers are not used for
+     trust; keep LAN discovery isolated and rely on outer access control.
 7. **Proxy / HTTP regression**
    - Serve the backend behind a local trusted TLS proxy (Caddy/Nginx) that
      terminates TLS and forwards `/` and `/signal` upgrades (plus whole-origin
@@ -373,6 +402,11 @@ with the bundled SHA-256 fallback.
   access control remains required for remote deployments.
 - WebRTC connectivity still depends on the network's ICE/STUN path; no TURN
   infrastructure is added here.
+- WebSocket upgrades do not currently enforce an Origin allowlist; browser
+  cross-origin protections plus unguessable one-time codes/session auth and
+  outer reverse-proxy authentication are relied on. Trusted LAN discovery must
+  only be enabled on isolated trusted networks; add proxy/network origin
+  enforcement there if needed.
 - Rate limiting is per-connection/code (not IP-based, by design), so an attacker
   able to open many connections gets separate attempt windows; short single-use
   code TTL and entropy bound guessing, while edge access control limits abuse.

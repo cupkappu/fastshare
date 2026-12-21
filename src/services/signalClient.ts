@@ -72,6 +72,12 @@ class SignalClient {
           if (message.type === 'hello') {
             self.serverConfig = message.payload as ServerHelloPayload;
           }
+          if (message.type === 'register-ack') {
+            const payload = message.payload as { deviceId?: unknown };
+            if (typeof payload?.deviceId === 'string') {
+              self.deviceId = payload.deviceId;
+            }
+          }
           console.log('[SignalClient] Received:', message.type);
           self.messageHandlers.forEach(function (handler) {
             handler(message);

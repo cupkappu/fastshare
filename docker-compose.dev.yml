@@ -2,8 +2,9 @@
 # Run: docker compose -f docker-compose.dev.yml up
 #
 # Public mode is the default: pair through one-time codes; discovery/broadcast
-# are off. For trusted-LAN smoke testing only, set TRUSTED_LAN_DISCOVERY=true
-# explicitly (never on public networks).
+# are off. For trusted-LAN smoke testing only, set both PUBLIC_MODE=false and
+# TRUSTED_LAN_DISCOVERY=true explicitly; PUBLIC_MODE=true + discovery=true
+# refuses startup. Never enable discovery on public networks.
 
 services:
   fastshare:

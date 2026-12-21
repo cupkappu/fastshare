@@ -13,25 +13,37 @@
   pairing code (`crypto.randomInt`, format `XXXXXX-YY`, SHA-256 hash stored,
   never logged). Codes have an explicit short TTL (default 120 s, configurable
   1–300 s via `PAIRING_CODE_TTL_SECONDS`), a per-code and per-connection attempt
-  cap (`PAIRING_CODE_MAX_ATTEMPTS`, default 5), sliding verification window
-  (`PAIRING_VERIFY_WINDOW_SECONDS`, default 60 s), atomic single-use claim, and
-  replay tombstone (hash only until original expiry).
-- The server assigns an internal identity to each WebSocket. A client-supplied
-  `deviceId` is display metadata only. Successful pairing binds the two actual
-  WebSocket connections in a server-side `session`; every forwarded P2P
-  signaling message and every Relay text/file/control message is validated
-  against that session and both connection membership.
+  cap (`PAIRING_CODE_MAX_ATTEMPTS`, default 5, clamped 1–10), sliding
+  verification window (`PAIRING_VERIFY_WINDOW_SECONDS`, default 60 s), atomic
+  single-use claim, and replay tombstone (hash only until original expiry).
+  Per-submitted-code failures include wrong/unknown, expired, already-used,
+  self-pair, and owner-unavailable; reaching the cap removes an active entry
+  and burns the submitted code hash (`MAX_ATTEMPTS_REACHED`) without letting
+  unrelated guesses invalidate a valid code.
+- Each WebSocket receives a server-random opaque identity at registration
+  (`peer-<24 hex>`). A client-supplied `deviceId` is ignored, is not an index or
+  occupancy key, and never yields an existence oracle; it is never echoed as
+  identity. A connection registers at most once (`ALREADY_REGISTERED`).
+  Successful pairing binds the two actual WebSocket connections in a
+  server-side `session`; every forwarded P2P signaling message and every Relay
+  text/file/control message is validated against that session and both
+  connection memberships.
 - The server ignores socket IP addresses, `X-Forwarded-*` headers, and
   client-supplied routing fields. Forwarded `from`/`to`/`sessionId` are written
   from server-known state. Mismatched payload fields are rejected, not trusted.
 - `peer-disconnect`, socket close, and failed/replaced frontend transport clear
   both sides' session bindings, active/pending codes, and in-flight relay
   transfers. Clients close old RTC connections/data channels and discard partial
-  transfers. Reconnecting requires a new one-time code.
-- `TRUSTED_LAN_DISCOVERY=true` (with `PUBLIC_MODE=false` recommended) is the
-  explicit opt-in that restores discovery/list broadcasts and `lan-connect`;
-  `lan-connect` creates the same server-authorized session before signaling.
-  Default public mode rejects `lan-connect` with `DISCOVERY_DISABLED`.
+  transfers, transitioning in-progress incoming/outgoing items to visible
+  `Error` states (`Connection closed` P2P, `Session closed` Relay). Reconnecting
+  requires a new one-time code.
+- `TRUSTED_LAN_DISCOVERY=true` requires `PUBLIC_MODE=false`; any
+  `PUBLIC_MODE=true` (or unset, default true) combined with
+  `TRUSTED_LAN_DISCOVERY=true` is a fail-closed startup configuration error.
+  With both explicit flags, discovery/list broadcasts and `lan-connect` are
+  restored; `lan-connect` creates the same server-authorized session before
+  signaling. Default public mode rejects `lan-connect` with
+  `DISCOVERY_DISABLED`.
 
 ## Connection greeting
 
@@ -53,7 +65,8 @@ Immediately after either WebSocket opens, the server sends:
 }
 ```
 
-No connection/device ID or peer metadata is included.
+No connection/device ID or peer metadata is included. Server-issued own
+`deviceId` is returned only in the registration ack.
 
 ## Client → Server (common)
 
@@ -63,7 +76,7 @@ No connection/device ID or peer metadata is included.
 {
   "type": "register",
   "payload": {
-    "deviceId": "optional-display-id [A-Za-z0-9._:-]{1,128}",
+    "deviceId": "optional display hint (ignored; not validated/indexed)",
     "displayName": "sanitized 1-64 chars",
     "capabilities": ["file-transfer", "short-code"]
   }
@@ -76,6 +89,7 @@ Ack `register-ack` on `/signal`, `registered` on relay:
 {
   "type": "register-ack",
   "payload": {
+    "deviceId": "peer-server-random-own-id",
     "name": "own display name only",
     "publicMode": true,
     "discoveryEnabled": false,
@@ -85,8 +99,11 @@ Ack `register-ack` on `/signal`, `registered` on relay:
 }
 ```
 
-The ack never contains other devices' IDs/names. Duplicate `deviceId` on the
-same endpoint returns `DEVICE_ID_IN_USE`.
+The ack contains only the connection's own server-random ID and display name;
+it never contains other devices' IDs/names, never reveals whether a supplied
+ID exists, and never allocates a client-chosen ID. Duplicate/replayed `register`
+on the same connection returns `ALREADY_REGISTERED` and does not change its
+identity or session.
 
 ### `generate-short-code`
 
@@ -114,12 +131,17 @@ Response:
 { "type": "verify-short-code", "payload": { "shortCode": "XXXXXX-YY" } }
 ```
 
-Checks (synchronously, before any claim): registered, unpaired, per-connection
-window not exceeded, checksum/format, replay tombstone, code exists for same
-endpoint, not expired, not self, per-code attempts below cap, owner socket still
-registered/open/unpaired. On success the code is consumed atomically, any other
-pending codes of both connections are revoked, a session is created, and both
-connections receive results:
+Checks/accounting (synchronously, before any claim): registered, unpaired,
+per-connection window not exceeded, checksum/format, per-submitted-code failure
+count below cap, replay tombstone, code exists for same endpoint, not expired,
+not self, owner socket still registered/open/unpaired. Wrong/unknown, expired,
+already-used, self-pair, and owner-unavailable verifies increment the
+per-submitted-code failure counter keyed by the normalized submitted code hash;
+reaching the cap removes any active code entry and burns that submitted hash
+(subsequent attempts get `MAX_ATTEMPTS_REACHED` until expiry/window). On success
+the code is consumed atomically, any other pending codes of both connections are
+revoked, a session is created, and both connections receive results
+(`peer.deviceId` is the peer's server-issued opaque ID):
 
 - Owner/generator receives:
 
@@ -130,7 +152,7 @@ connections receive results:
     "sessionId": "random-server-session-id",
     "role": "generator",
     "reason": "short-code",
-    "peer": { "deviceId": "owner-peer-display-id", "displayName": "Peer" }
+    "peer": { "deviceId": "owner-peer-server-id", "displayName": "Peer" }
   }
 }
 ```
@@ -144,13 +166,15 @@ connections receive results:
     "sessionId": "random-server-session-id",
     "role": "verifier",
     "reason": "short-code",
-    "peer": { "deviceId": "verifier-peer-display-id", "displayName": "Peer" }
+    "peer": { "deviceId": "verifier-peer-server-id", "displayName": "Peer" }
   }
 }
 ```
 
 Concurrent/replayed attempts receive `SHORT_CODE_USED` (or `SHORT_CODE_INVALID`
-after tombstone expiry); expired codes receive `SHORT_CODE_EXPIRED`.
+after tombstone expiry); expired codes receive `SHORT_CODE_EXPIRED` (counted as
+failures for the submitted code hash). Rejections due to attempt limit return
+`MAX_ATTEMPTS_REACHED`.
 
 ### `revoke-short-code`
 
@@ -274,6 +298,7 @@ subsequent chunks/ends for old transfer IDs return `NOT_PAIRED` /
 | --- | --- |
 | `INVALID_FORMAT` | Malformed payload/type/field bounds |
 | `NOT_REGISTERED` | Connection not registered |
+| `ALREADY_REGISTERED` | Connection already registered; identity is server-fixed |
 | `NOT_PAIRED` | No active paired session (or session was cleaned) |
 | `FORBIDDEN_SESSION` | `sessionId` not owned by connection |
 | `FORBIDDEN_SOURCE` | Payload `from` does not match sender connection |
@@ -281,12 +306,11 @@ subsequent chunks/ends for old transfer IDs return `NOT_PAIRED` /
 | `SHORT_CODE_INVALID` | Unknown/wrong/revoked code |
 | `SHORT_CODE_EXPIRED` | Code TTL elapsed |
 | `SHORT_CODE_USED` | Code already consumed / concurrent loser / replay |
-| `MAX_ATTEMPTS_REACHED` | Per-connection or per-code attempt limit hit |
-| `CANNOT_PAIR_SELF` | Owner attempted to verify own code |
+| `MAX_ATTEMPTS_REACHED` | Per-connection or per-submitted-code attempt limit hit |
+| `CANNOT_PAIR_SELF` | Owner attempted to verify own code (counted failure) |
 | `ALREADY_PAIRED` | Active session exists; disconnect first |
 | `PAIRING_UNAVAILABLE` | Target unavailable/busy or session creation failed |
 | `DISCOVERY_DISABLED` | `lan-connect` rejected in public mode |
-| `DEVICE_ID_IN_USE` | Registered deviceId already used on endpoint |
 | `TRANSFER_EXISTS` / `TOO_MANY_TRANSFERS` | Relay transfer map limits |
 | `TRANSFER_NOT_FOUND` | Unknown/cleaned/cancelled relay transfer |
 | `FORBIDDEN_TRANSFER` | Sender/party does not own relay transfer |
@@ -296,11 +320,18 @@ subsequent chunks/ends for old transfer IDs return `NOT_PAIRED` /
 ## Limits and logging
 
 - WebSocket payload cap 2 MiB; relay text ≤ 1.5 MB; chunk base64 ≤ 200 KiB
-  (≤128 KiB decoded); relay file ≤ 512 MiB; ≤16 active transfers per session;
-  idle transfers pruned after 5 minutes.
+  (≤128 KiB decoded); relay file ≤ 512 MiB; ≤16 active transfers per session.
+  Idle transfers are pruned after 300 s (configurable via
+  `RELAY_TRANSFER_IDLE_TTL_SECONDS`, clamped 1–3600 s) measured from the last
+  meta/chunk activity, not creation time; housekeeping interval configurable via
+  `TRANSFER_PRUNE_INTERVAL_MS` (clamped 100–60000 ms).
 - Short codes are never logged or persisted in plaintext; server logs contain
   only event labels and internal connection identifier (no IP, no proxy header,
   no code, no peer metadata in public mode).
+- Server does not use IP addresses or proxy headers for auth/limiting. WS
+  Origin headers are not validated; keep trusted-LAN discovery isolated and use
+  outer access control (Caddy + Authelia covering all paths including `/signal`
+  and `/ws` for remote exposure).
 - Standard codes: all message types above are case-sensitive; JSON only.
 
 ## Version history
@@ -309,3 +340,4 @@ subsequent chunks/ends for old transfer IDs return `NOT_PAIRED` /
 | --- | --- |
 | 1.0 | Initial unauthenticated discovery/short-code contract (superseded) |
 | 2.0 | Public mode default, atomic one-time code pairing, server-bound sessions, full per-message authorization, explicit trusted-LAN opt-in, cleanup |
+| 2.1 | Server-issued registration IDs (client deviceId ignored, no probe/oracle, single registration), fail-closed PUBLIC_MODE/TRUSTED_LAN_DISCOVERY conflict, per-submitted-code failure caps/burn, last-activity relay pruning, partial-transfer disconnect UI cleanup |

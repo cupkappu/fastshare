@@ -5,8 +5,9 @@
 #   2. Run (public mode, default): docker compose -f docker-compose.test-p2p.yml up -d
 #   3. Open browser tabs to http://localhost:8459
 #   4. Public mode default: pair with a one-time code (no discovery/broadcast).
-#      For trusted-LAN discovery smoke testing ONLY, opt in explicitly:
-#        TRUSTED_LAN_DISCOVERY=true docker compose -f docker-compose.test-p2p.yml up -d
+#      For trusted-LAN discovery smoke testing ONLY, opt in explicitly with
+#      BOTH flags (PUBLIC_MODE=true + discovery=true is a fail-closed conflict):
+#        PUBLIC_MODE=false TRUSTED_LAN_DISCOVERY=true docker compose -f docker-compose.test-p2p.yml up -d
 #      Never enable LAN discovery on an untrusted/public network.
 
 services:

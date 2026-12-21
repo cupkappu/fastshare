@@ -127,7 +127,15 @@ export function useWebSocket(): UseWebSocketReturn {
           wsClient.register(deviceIdRef.current);
           break;
         case 'registered': {
-          const payload = message.payload as { name?: string; discoveryEnabled?: boolean };
+          const payload = message.payload as {
+            name?: string;
+            deviceId?: string;
+            discoveryEnabled?: boolean;
+          };
+          if (typeof payload?.deviceId === 'string') {
+            deviceIdRef.current = payload.deviceId;
+            localStorage.setItem('fastshare-relay-device-id', payload.deviceId);
+          }
           if (typeof payload?.name === 'string') {
             setOwnName(payload.name);
           }

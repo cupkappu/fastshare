@@ -436,6 +436,11 @@ async function openClient(
   });
   await page.goto(url);
   await page.waitForSelector('h1', { timeout: 15000 });
+  await page.waitForFunction(
+    () => /^peer-[a-f0-9]{24}$/.test(localStorage.getItem('p2p-device-id') || ''),
+    undefined,
+    { timeout: 10000 }
+  );
   return { label, context, page, logs, pageErrors, downloads };
 }
 

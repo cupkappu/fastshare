@@ -27,11 +27,12 @@ class RawClient {
 
   static async connect(port: number, requestPath = '/signal'): Promise<RawClient> {
     const ws = new WebSocket(`ws://127.0.0.1:${port}${requestPath}`);
+    const client = new RawClient(ws);
     await new Promise<void>((resolve, reject) => {
       ws.once('open', () => resolve());
       ws.once('error', reject);
     });
-    return new RawClient(ws);
+    return client;
   }
 
   send(type: string, payload: Record<string, unknown> = {}): void {
@@ -201,6 +202,40 @@ async function startBackend(env: Record<string, string>): Promise<Backend> {
   };
 }
 
+async function expectConfigFailure(env: Record<string, string>): Promise<{
+  exitCode: number | null;
+  output: string;
+}> {
+  const port = await getFreePort();
+  const child = spawn(process.execPath, ['server/index.js'], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(port),
+      HOST: '127.0.0.1',
+      ...env,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  child.stdout?.on('data', (chunk) => {
+    output += chunk.toString();
+  });
+  child.stderr?.on('data', (chunk) => {
+    output += chunk.toString();
+  });
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error(`Server did not exit for conflicting config: ${output}`));
+    }, 8000);
+    child.once('exit', (exitCode) => {
+      clearTimeout(timer);
+      resolve({ exitCode, output });
+    });
+  });
+}
+
 async function connectRegistered(
   port: number,
   requestPath: string,
@@ -210,6 +245,7 @@ async function connectRegistered(
   client: RawClient;
   hello: Record<string, any>;
   ack: Record<string, any>;
+  deviceId: string;
 }> {
   const client = await RawClient.connect(port, requestPath);
   const hello = await client.waitForPayload('hello');
@@ -217,7 +253,10 @@ async function connectRegistered(
   const ack = await client.waitForPayload(
     requestPath === '/signal' ? 'register-ack' : 'registered'
   );
-  return { client, hello, ack };
+  expect(typeof ack.deviceId).toBe('string');
+  expect(ack.deviceId).toMatch(/^peer-[a-f0-9]{24}$/);
+  expect(ack.deviceId).not.toBe(deviceId);
+  return { client, hello, ack, deviceId: ack.deviceId as string };
 }
 
 async function pairByCode(
@@ -320,6 +359,7 @@ async function relaySendFile(
 let publicBackend: Backend;
 let shortTtlBackend: Backend;
 let lanBackend: Backend;
+let idleBackend: Backend;
 const observedCodes: string[] = [];
 
 test.describe('Public-mode pairing and session authorization protocol', () => {
@@ -351,6 +391,15 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       PAIRING_CODE_MAX_ATTEMPTS: '5',
       PAIRING_VERIFY_WINDOW_SECONDS: '60',
     });
+    idleBackend = await startBackend({
+      PUBLIC_MODE: 'true',
+      TRUSTED_LAN_DISCOVERY: 'false',
+      PAIRING_CODE_TTL_SECONDS: '120',
+      PAIRING_CODE_MAX_ATTEMPTS: '5',
+      PAIRING_VERIFY_WINDOW_SECONDS: '60',
+      RELAY_TRANSFER_IDLE_TTL_SECONDS: '1',
+      TRANSFER_PRUNE_INTERVAL_MS: '100',
+    });
   });
 
   test.afterAll(async () => {
@@ -358,11 +407,13 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       publicBackend?.stop(),
       shortTtlBackend?.stop(),
       lanBackend?.stop(),
+      idleBackend?.stop(),
     ]);
     for (const code of observedCodes) {
       expect(publicBackend?.logs().includes(code)).toBe(false);
       expect(shortTtlBackend?.logs().includes(code)).toBe(false);
       expect(lanBackend?.logs().includes(code)).toBe(false);
+      expect(idleBackend?.logs().includes(code)).toBe(false);
     }
   });
 
@@ -374,11 +425,12 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       const b = await connectRegistered(publicBackend.port, '/signal', 'dev-b', 'Bob');
       const c = await connectRegistered(publicBackend.port, '/signal', 'dev-c', 'Carol');
       p2p.push(a.client, b.client, c.client);
+      expect(new Set([a.deviceId, b.deviceId, c.deviceId]).size).toBe(3);
 
       const p2pIdentities = [
-        { id: 'dev-a', name: 'Alice' },
-        { id: 'dev-b', name: 'Bob' },
-        { id: 'dev-c', name: 'Carol' },
+        { id: a.deviceId, name: 'Alice' },
+        { id: b.deviceId, name: 'Bob' },
+        { id: c.deviceId, name: 'Carol' },
       ];
       const p2pItems = [a, b, c];
       for (const [index, item] of p2pItems.entries()) {
@@ -388,8 +440,8 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
         expect(item.hello.pairing.codeTtlMs).toBe(120000);
         expect(item.hello.pairing.maxAttempts).toBe(3);
         expect(item.hello.pairing.verifyWindowMs).toBe(10000);
+        expect(item.ack.deviceId).toBe(p2pIdentities[index].id);
         const ackText = JSON.stringify(item.ack);
-        expect(ackText).not.toContain(p2pIdentities[index].id);
         for (const [otherIndex, other] of p2pIdentities.entries()) {
           if (otherIndex === index) {
             continue;
@@ -421,32 +473,32 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
 
       c.client.send('offer', {
         sessionId: 'guessed-session',
-        from: 'dev-c',
-        to: 'dev-a',
+        from: c.deviceId,
+        to: a.deviceId,
         sdp: { type: 'offer', sdp: 'v=0' },
       });
       await c.client.waitForError('NOT_PAIRED');
       c.client.send('answer', {
         sessionId: 'guessed-session',
-        from: 'dev-c',
-        to: 'dev-a',
+        from: c.deviceId,
+        to: a.deviceId,
         sdp: { type: 'answer', sdp: 'v=0' },
       });
       await c.client.waitForError('NOT_PAIRED');
       c.client.send('ice-candidate', {
         sessionId: 'guessed-session',
-        from: 'dev-c',
-        to: 'dev-a',
+        from: c.deviceId,
+        to: a.deviceId,
         candidate: { candidate: 'candidate:1 1 UDP 1 127.0.0.1 1 typ host' },
       });
       await c.client.waitForError('NOT_PAIRED');
       c.client.send('peer-disconnect', {
         sessionId: 'guessed-session',
-        from: 'dev-c',
-        to: 'dev-a',
+        from: c.deviceId,
+        to: a.deviceId,
       });
       await c.client.waitForError('NOT_PAIRED');
-      c.client.send('lan-connect', { to: 'dev-a' });
+      c.client.send('lan-connect', { to: a.deviceId });
       await c.client.waitForError('DISCOVERY_DISABLED');
       await sleep(120);
       expect(a.client.hasQueued('offer')).toBe(false);
@@ -458,17 +510,18 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       const rb = await connectRegistered(publicBackend.port, '/ws', 'relay-b', 'Relay Bob');
       const rc = await connectRegistered(publicBackend.port, '/ws', 'relay-c', 'Relay Carol');
       relay.push(ra.client, rb.client, rc.client);
+      expect(new Set([ra.deviceId, rb.deviceId, rc.deviceId]).size).toBe(3);
       const relayIdentities = [
-        { id: 'relay-a', name: 'Relay Alice' },
-        { id: 'relay-b', name: 'Relay Bob' },
-        { id: 'relay-c', name: 'Relay Carol' },
+        { id: ra.deviceId, name: 'Relay Alice' },
+        { id: rb.deviceId, name: 'Relay Bob' },
+        { id: rc.deviceId, name: 'Relay Carol' },
       ];
       const relayItems = [ra, rb, rc];
       for (const [index, item] of relayItems.entries()) {
         expect(item.hello.publicMode).toBe(true);
         expect(item.hello.discoveryEnabled).toBe(false);
+        expect(item.ack.deviceId).toBe(relayIdentities[index].id);
         const ackText = JSON.stringify(item.ack);
-        expect(ackText).not.toContain(relayIdentities[index].id);
         for (const [otherIndex, other] of relayIdentities.entries()) {
           if (otherIndex === index) {
             continue;
@@ -489,15 +542,15 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
 
       rc.client.send('text', {
         sessionId: 'guessed-session',
-        from: 'relay-c',
-        to: 'relay-a',
+        from: rc.deviceId,
+        to: ra.deviceId,
         text: 'forged',
       });
       await rc.client.waitForError('NOT_PAIRED');
       rc.client.send('file-meta', {
         sessionId: 'guessed-session',
-        from: 'relay-c',
-        to: 'relay-a',
+        from: rc.deviceId,
+        to: ra.deviceId,
         transferId: 'forged-transfer',
         fileName: 'forged.bin',
         fileSize: 4,
@@ -506,8 +559,8 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       await rc.client.waitForError('NOT_PAIRED');
       rc.client.send('file-chunk', {
         sessionId: 'guessed-session',
-        from: 'relay-c',
-        to: 'relay-a',
+        from: rc.deviceId,
+        to: ra.deviceId,
         transferId: 'forged-transfer',
         chunk: Buffer.from('test').toString('base64'),
         chunkIndex: 0,
@@ -516,8 +569,8 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       await rc.client.waitForError('NOT_PAIRED');
       rc.client.send('file-end', {
         sessionId: 'guessed-session',
-        from: 'relay-c',
-        to: 'relay-a',
+        from: rc.deviceId,
+        to: ra.deviceId,
         transferId: 'forged-transfer',
       });
       await rc.client.waitForError('NOT_PAIRED');
@@ -553,6 +606,74 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       await Promise.all([...p2p, ...relay].map((client) => client.close()));
     }
   });
+
+  test('public default registration ignores client device IDs: no probe oracle, squatting, or impersonation', async () => {
+    const clients: RawClient[] = [];
+    try {
+      const probe = await connectRegistered(publicBackend.port, '/signal', 'victim-id', 'Probe');
+      const b = await connectRegistered(publicBackend.port, '/signal', 'victim-id', 'Bob');
+      const a = await connectRegistered(publicBackend.port, '/signal', 'victim-id', 'Alice');
+      clients.push(probe.client, b.client, a.client);
+      expect(new Set([probe.deviceId, b.deviceId, a.deviceId]).size).toBe(3);
+
+      // Supplying a real peer's server-issued ID as a client deviceId is ignored.
+      const auditor = await connectRegistered(publicBackend.port, '/signal', a.deviceId, 'Auditor');
+      clients.push(auditor.client);
+      expect(auditor.deviceId).not.toBe(a.deviceId);
+      await sleep(150);
+      for (const item of [probe, b, a, auditor]) {
+        expect(item.client.hasQueued('error')).toBe(false);
+        expect(item.client.all.map((message) => message.type)).toEqual(['hello', 'register-ack']);
+      }
+      expect(probe.ack.deviceId).not.toBe('victim-id');
+      expect(JSON.stringify(a.client.all)).not.toContain('Probe');
+
+      auditor.client.send('offer', {
+        sessionId: 'guess',
+        from: auditor.deviceId,
+        to: a.deviceId,
+        sdp: { type: 'offer', sdp: 'v=0' },
+      });
+      await auditor.client.waitForError('NOT_PAIRED');
+
+      a.client.send('generate-short-code', {});
+      const generated = await a.client.waitForPayload('short-code-generated');
+      observedCodes.push(generated.shortCode);
+      b.client.send('verify-short-code', { shortCode: generated.shortCode });
+      const [verified, established] = await Promise.all([
+        b.client.waitForPayload('short-code-verified'),
+        a.client.waitForPayload('pair-established'),
+      ]);
+      expect(verified.sessionId).toBe(established.sessionId);
+      expect(verified.peer.deviceId).toBe(a.deviceId);
+      expect(established.peer.deviceId).toBe(b.deviceId);
+
+      const ra = await connectRegistered(publicBackend.port, '/ws', 'relay-victim', 'Relay A');
+      const rb = await connectRegistered(publicBackend.port, '/ws', 'relay-victim', 'Relay B');
+      clients.push(ra.client, rb.client);
+      expect(ra.deviceId).not.toBe(rb.deviceId);
+      await sleep(100);
+      expect(ra.client.hasQueued('error')).toBe(false);
+      expect(rb.client.hasQueued('error')).toBe(false);
+      expect(ra.client.all.map((message) => message.type)).toEqual(['hello', 'registered']);
+      expect(rb.client.all.map((message) => message.type)).toEqual(['hello', 'registered']);
+
+      test.info().annotations.push({
+        type: 'server-assigned-device-ids',
+        description: JSON.stringify({
+          distinctServerIds: new Set([probe.deviceId, b.deviceId, a.deviceId]).size,
+          duplicateClientIdAcceptedWithoutOracle: true,
+          suppliedRealIdIgnored: auditor.deviceId !== a.deviceId,
+          squattingBlocked: false,
+          pairingWorkedDespiteDuplicateClientId: verified.sessionId === established.sessionId,
+          relayDuplicateClientIdAccepted: ra.deviceId !== rb.deviceId,
+        }),
+      });
+    } finally {
+      await Promise.all(clients.map((client) => client.close()));
+    }
+  });
+
 
   test('one-time code: secure format, explicit short TTL, attempt limit, revoke, concurrent claim, replay, expiry', async () => {
     const clients: RawClient[] = [];
@@ -625,20 +746,21 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       const failures = raceResults.filter((message) => message.type === 'error');
       expect(successes).toHaveLength(1);
       expect(failures).toHaveLength(1);
-      expect((failures[0].payload as any).code).toBe('SHORT_CODE_USED');
+      expect((failures[0].payload as Record<string, unknown>).code).toBe('SHORT_CODE_USED');
       const winnerPayload = successes[0].payload as Record<string, unknown>;
       const winner =
         raceResults[0] === successes[0] ? concurrentB.client : concurrentC.client;
       const loser =
         raceResults[0] === successes[0] ? concurrentC.client : concurrentB.client;
-      const winnerDeviceId = raceResults[0] === successes[0] ? 'race-b' : 'race-c';
+      const winnerDeviceId =
+        raceResults[0] === successes[0] ? concurrentB.deviceId : concurrentC.deviceId;
       expect(loser).not.toBe(winner);
       const established = await a.client.waitForPayload('pair-established');
       expect(established.sessionId).toBe(winnerPayload.sessionId);
       expect(established.role).toBe('generator');
       expect(established.reason).toBe('short-code');
       expect(winnerPayload.role).toBe('verifier');
-      expect((winnerPayload.peer as Record<string, unknown>).deviceId).toBe('code-a');
+      expect((winnerPayload.peer as Record<string, unknown>).deviceId).toBe(a.deviceId);
       expect((established.peer as Record<string, unknown>).deviceId).toBe(winnerDeviceId);
       expect(a.client.hasQueued('pair-established')).toBe(false);
 
@@ -653,7 +775,7 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       winner.send('offer', {
         sessionId: winnerPayload.sessionId,
         from: winnerDeviceId,
-        to: 'code-a',
+        to: a.deviceId,
         sdp: { type: 'offer', sdp: 'v=0' },
       });
       const offer = await a.client.waitForPayload('offer');
@@ -661,7 +783,7 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       expect(offer.from).toBe(winnerDeviceId);
       a.client.send('peer-disconnect', {
         sessionId: winnerPayload.sessionId,
-        from: 'code-a',
+        from: a.deviceId,
         to: offer.from,
       });
       const disconnect = await winner.waitForPayload('peer-disconnect');
@@ -669,7 +791,7 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       winner.send('offer', {
         sessionId: winnerPayload.sessionId,
         from: offer.from,
-        to: 'code-a',
+        to: a.deviceId,
         sdp: { type: 'offer', sdp: 'v=0' },
       });
       await winner.waitForError('NOT_PAIRED');
@@ -696,7 +818,7 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       expB.client.send('verify-short-code', { shortCode: shortCode.shortCode });
       await expB.client.waitForError('SHORT_CODE_EXPIRED');
       expB.client.send('verify-short-code', { shortCode: shortCode.shortCode });
-      await expB.client.waitForError('SHORT_CODE_INVALID');
+      await expB.client.waitForError('SHORT_CODE_EXPIRED');
       expect(expA.client.hasQueued('pair-established')).toBe(false);
       expA.client.send('generate-short-code', {});
       const freshShort = await expA.client.waitForPayload('short-code-generated');
@@ -730,6 +852,177 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
     }
   });
 
+  test('per-code failure limit counts wrong, self, used, and expired attempts and burns the code', async () => {
+    const clients: RawClient[] = [];
+    try {
+      // Wrong valid-format code attempts are counted per submitted code hash
+      // across connections; reaching the cap burns that submitted code.
+      const wrongCode = validButUnknownCode(42);
+      for (let index = 0; index < 4; index += 1) {
+        const probe = await connectRegistered(
+          publicBackend.port,
+          '/signal',
+          `wrong-probe-${index}`,
+          `Wrong Probe ${index}`
+        );
+        clients.push(probe.client);
+        probe.client.send('verify-short-code', { shortCode: wrongCode });
+        const error = await probe.client.waitForError();
+        expect(error.code).toBe(index < 2 ? 'SHORT_CODE_INVALID' : 'MAX_ATTEMPTS_REACHED');
+      }
+
+      // Repeated failed attempts against an active code (self verification)
+      // invalidate that code at the cap; a subsequent valid verifier is denied.
+      const selfOwner = await connectRegistered(
+        publicBackend.port,
+        '/signal',
+        'self-owner',
+        'Self Owner'
+      );
+      const selfVerifier = await connectRegistered(
+        publicBackend.port,
+        '/signal',
+        'self-verifier',
+        'Self Verifier'
+      );
+      clients.push(selfOwner.client, selfVerifier.client);
+      selfOwner.client.send('generate-short-code', {});
+      const selfCode = await selfOwner.client.waitForPayload('short-code-generated');
+      observedCodes.push(selfCode.shortCode);
+      selfOwner.client.send('verify-short-code', { shortCode: selfCode.shortCode });
+      await selfOwner.client.waitForError('CANNOT_PAIR_SELF');
+      selfOwner.client.send('verify-short-code', { shortCode: selfCode.shortCode });
+      await selfOwner.client.waitForError('CANNOT_PAIR_SELF');
+      selfOwner.client.send('verify-short-code', { shortCode: selfCode.shortCode });
+      await selfOwner.client.waitForError('MAX_ATTEMPTS_REACHED');
+      selfVerifier.client.send('verify-short-code', { shortCode: selfCode.shortCode });
+      await selfVerifier.client.waitForError('MAX_ATTEMPTS_REACHED');
+      expect(selfOwner.client.hasQueued('pair-established')).toBe(false);
+      expect(selfVerifier.client.hasQueued('short-code-verified')).toBe(false);
+
+      // Wrong guesses for unrelated codes do not burn or DoS a different valid code.
+      const realOwner = await connectRegistered(
+        publicBackend.port,
+        '/signal',
+        'real-owner',
+        'Real Owner'
+      );
+      const attacker = await connectRegistered(
+        publicBackend.port,
+        '/signal',
+        'real-attacker',
+        'Real Attacker'
+      );
+      const realVerifier = await connectRegistered(
+        publicBackend.port,
+        '/signal',
+        'real-verifier',
+        'Real Verifier'
+      );
+      clients.push(realOwner.client, attacker.client, realVerifier.client);
+      realOwner.client.send('generate-short-code', {});
+      const realCode = await realOwner.client.waitForPayload('short-code-generated');
+      observedCodes.push(realCode.shortCode);
+      attacker.client.send('verify-short-code', { shortCode: validButUnknownCode(77) });
+      await attacker.client.waitForError('SHORT_CODE_INVALID');
+      realVerifier.client.send('verify-short-code', { shortCode: realCode.shortCode });
+      const [realVerified, realEstablished] = await Promise.all([
+        realVerifier.client.waitForPayload('short-code-verified'),
+        realOwner.client.waitForPayload('pair-established'),
+      ]);
+      expect(realVerified.sessionId).toBe(realEstablished.sessionId);
+
+      // Used-code replay attempts are counted too; the cap burns the used hash.
+      const usedOwner = await connectRegistered(
+        publicBackend.port,
+        '/signal',
+        'used-owner',
+        'Used Owner'
+      );
+      const usedVerifier = await connectRegistered(
+        publicBackend.port,
+        '/signal',
+        'used-verifier',
+        'Used Verifier'
+      );
+      clients.push(usedOwner.client, usedVerifier.client);
+      const usedPair = await pairByCode(usedOwner.client, usedVerifier.client);
+      observedCodes.push(usedPair.code);
+      for (let index = 0; index < 4; index += 1) {
+        const replay = await connectRegistered(
+          publicBackend.port,
+          '/signal',
+          `used-replay-${index}`,
+          `Used Replay ${index}`
+        );
+        clients.push(replay.client);
+        replay.client.send('verify-short-code', { shortCode: usedPair.code });
+        const error = await replay.client.waitForError();
+        expect(error.code).toBe(index < 2 ? 'SHORT_CODE_USED' : 'MAX_ATTEMPTS_REACHED');
+        expect(replay.client.hasQueued('short-code-verified')).toBe(false);
+      }
+
+      // Expired-code attempts are counted per submitted code hash; reaching
+      // the cap invalidates the entry and burns the code.
+      const expOwner = await connectRegistered(
+        shortTtlBackend.port,
+        '/signal',
+        'exp-owner',
+        'Expired Owner'
+      );
+      const expVerifier = await connectRegistered(
+        shortTtlBackend.port,
+        '/signal',
+        'exp-verifier',
+        'Expired Verifier'
+      );
+      clients.push(expOwner.client, expVerifier.client);
+      expOwner.client.send('generate-short-code', {});
+      const expCode = await expOwner.client.waitForPayload('short-code-generated');
+      observedCodes.push(expCode.shortCode);
+      await sleep(1250);
+      for (let index = 0; index < 4; index += 1) {
+        const probe = await connectRegistered(
+          shortTtlBackend.port,
+          '/signal',
+          `exp-probe-${index}`,
+          `Expired Probe ${index}`
+        );
+        clients.push(probe.client);
+        probe.client.send('verify-short-code', { shortCode: expCode.shortCode });
+        const error = await probe.client.waitForError();
+        expect(error.code).toBe(index < 2 ? 'SHORT_CODE_EXPIRED' : 'MAX_ATTEMPTS_REACHED');
+        expect(probe.client.hasQueued('short-code-verified')).toBe(false);
+      }
+      expect(expOwner.client.hasQueued('pair-established')).toBe(false);
+      expOwner.client.send('generate-short-code', {});
+      const freshExp = await expOwner.client.waitForPayload('short-code-generated');
+      observedCodes.push(freshExp.shortCode);
+      expVerifier.client.send('verify-short-code', { shortCode: freshExp.shortCode });
+      const [expVerified, expEstablished] = await Promise.all([
+        expVerifier.client.waitForPayload('short-code-verified'),
+        expOwner.client.waitForPayload('pair-established'),
+      ]);
+      expect(expVerified.sessionId).toBe(expEstablished.sessionId);
+
+      test.info().annotations.push({
+        type: 'per-code-failure-limits',
+        description: JSON.stringify({
+          maxAttemptsPerCode: 3,
+          wrongCodeSequence: ['SHORT_CODE_INVALID', 'SHORT_CODE_INVALID', 'MAX_ATTEMPTS_REACHED', 'MAX_ATTEMPTS_REACHED'],
+          selfVerifyInvalidatesCode: true,
+          unrelatedWrongGuessDidNotBurnValidCode: true,
+          usedReplayBurned: true,
+          expiredAttemptsBurned: true,
+          freshCodePairedAfterExpiryBurn: true,
+        }),
+      });
+    } finally {
+      await Promise.all(clients.map((client) => client.close()));
+    }
+  });
+
+
   test('paired sessions reject forged signaling and relay messages, enforce file lifecycle, and clean up on disconnect/reconnect', async () => {
     const clients: RawClient[] = [];
     try {
@@ -737,35 +1030,44 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       const b = await connectRegistered(publicBackend.port, '/signal', 'auth-b', 'Auth Bob');
       const c = await connectRegistered(publicBackend.port, '/signal', 'auth-c', 'Auth Carol');
       clients.push(a.client, b.client, c.client);
+      const A = a.deviceId;
+      const B = b.deviceId;
+      const C = c.deviceId;
       const p2pPair = await pairByCode(a.client, b.client);
       observedCodes.push(p2pPair.code);
       expect(p2pPair.code).toMatch(/^[A-Z2-7]{6}-[A-Z2-7]{2}$/);
 
+      a.client.send('register', { deviceId: 'hijack-id', displayName: 'Hijacked' });
+      await a.client.waitForError('ALREADY_REGISTERED');
+      c.client.send('register', { deviceId: C, displayName: 'Changed' });
+      await c.client.waitForError('ALREADY_REGISTERED');
+      expect(a.client.hasQueued('pair-established')).toBe(false);
+
       c.client.send('offer', {
         sessionId: p2pPair.sessionId,
-        from: 'auth-a',
-        to: 'auth-b',
+        from: A,
+        to: B,
         sdp: { type: 'offer', sdp: 'v=0' },
       });
       await c.client.waitForError('NOT_PAIRED');
       a.client.send('offer', {
         sessionId: 'wrong-session',
-        from: 'auth-a',
-        to: 'auth-b',
+        from: A,
+        to: B,
         sdp: { type: 'offer', sdp: 'v=0' },
       });
       await a.client.waitForError('FORBIDDEN_SESSION');
       a.client.send('offer', {
         sessionId: p2pPair.sessionId,
-        from: 'auth-c',
-        to: 'auth-b',
+        from: C,
+        to: B,
         sdp: { type: 'offer', sdp: 'v=0' },
       });
       await a.client.waitForError('FORBIDDEN_SOURCE');
       a.client.send('offer', {
         sessionId: p2pPair.sessionId,
-        from: 'auth-a',
-        to: 'auth-c',
+        from: A,
+        to: C,
         sdp: { type: 'offer', sdp: 'v=0' },
       });
       await a.client.waitForError('FORBIDDEN_TARGET');
@@ -774,28 +1076,28 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
 
       b.client.send('answer', {
         sessionId: p2pPair.sessionId,
-        from: 'auth-b',
-        to: 'auth-a',
+        from: B,
+        to: A,
         sdp: { type: 'answer', sdp: 'v=0' },
       });
       const answer = await a.client.waitForPayload('answer');
-      expect(answer.from).toBe('auth-b');
-      expect(answer.to).toBe('auth-a');
+      expect(answer.from).toBe(B);
+      expect(answer.to).toBe(A);
       expect(answer.sessionId).toBe(p2pPair.sessionId);
 
       a.client.send('ice-candidate', {
         sessionId: p2pPair.sessionId,
-        from: 'auth-a',
-        to: 'auth-b',
+        from: A,
+        to: B,
         candidate: { candidate: 'candidate:1 1 UDP 1 127.0.0.1 5000 typ host' },
       });
       const ice = await b.client.waitForPayload('ice-candidate');
-      expect(ice.from).toBe('auth-a');
+      expect(ice.from).toBe(A);
       expect(ice.sessionId).toBe(p2pPair.sessionId);
       c.client.send('ice-candidate', {
         sessionId: p2pPair.sessionId,
-        from: 'auth-a',
-        to: 'auth-b',
+        from: A,
+        to: B,
         candidate: { candidate: 'candidate:forged' },
       });
       await c.client.waitForError('NOT_PAIRED');
@@ -804,35 +1106,37 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
 
       a.client.send('peer-disconnect', {
         sessionId: p2pPair.sessionId,
-        from: 'auth-c',
-        to: 'auth-b',
+        from: C,
+        to: B,
       });
       await a.client.waitForError('FORBIDDEN_SOURCE');
       c.client.send('peer-disconnect', {
         sessionId: p2pPair.sessionId,
-        from: 'auth-a',
-        to: 'auth-b',
+        from: A,
+        to: B,
       });
       await c.client.waitForError('NOT_PAIRED');
       a.client.send('offer', {
         sessionId: p2pPair.sessionId,
-        from: 'auth-a',
-        to: 'auth-b',
+        from: A,
+        to: B,
         sdp: { type: 'offer', sdp: 'v=session-still-valid' },
       });
       const stillForwarded = await b.client.waitForPayload('offer');
       expect(stillForwarded.sessionId).toBe(p2pPair.sessionId);
+      expect(stillForwarded.from).toBe(A);
+      expect(stillForwarded.fromName).toBe('Auth Alice');
       a.client.send('peer-disconnect', {
         sessionId: p2pPair.sessionId,
-        from: 'auth-a',
-        to: 'auth-b',
+        from: A,
+        to: B,
       });
       const p2pDisconnect = await b.client.waitForPayload('peer-disconnect');
       expect(p2pDisconnect.sessionId).toBe(p2pPair.sessionId);
       a.client.send('offer', {
         sessionId: p2pPair.sessionId,
-        from: 'auth-a',
-        to: 'auth-b',
+        from: A,
+        to: B,
         sdp: { type: 'offer', sdp: 'v=after-disconnect' },
       });
       await a.client.waitForError('NOT_PAIRED');
@@ -843,12 +1147,15 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       const rb = await connectRegistered(publicBackend.port, '/ws', 'relay-auth-b', 'Relay B');
       const rc = await connectRegistered(publicBackend.port, '/ws', 'relay-auth-c', 'Relay C');
       clients.push(ra.client, rb.client, rc.client);
+      const RA = ra.deviceId;
+      const RB = rb.deviceId;
+      const RC = rc.deviceId;
       const relayPair = await pairByCode(ra.client, rb.client);
       observedCodes.push(relayPair.code);
       const relaySession = {
         sessionId: relayPair.sessionId,
-        from: 'relay-auth-a',
-        to: 'relay-auth-b',
+        from: RA,
+        to: RB,
       };
 
       for (const [type, extra] of [
@@ -862,15 +1169,15 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
         rc.client.send(type, { ...relaySession, ...extra });
         await rc.client.waitForError('NOT_PAIRED');
       }
-      ra.client.send('text', { ...relaySession, from: 'relay-auth-c', text: 'forged source' });
+      ra.client.send('text', { ...relaySession, from: RC, text: 'forged source' });
       await ra.client.waitForError('FORBIDDEN_SOURCE');
-      ra.client.send('text', { ...relaySession, to: 'relay-auth-c', text: 'forged target' });
+      ra.client.send('text', { ...relaySession, to: RC, text: 'forged target' });
       await ra.client.waitForError('FORBIDDEN_TARGET');
       ra.client.send('text', { ...relaySession, sessionId: 'wrong-session', text: 'wrong session' });
       await ra.client.waitForError('FORBIDDEN_SESSION');
       ra.client.send('file-meta', {
         ...relaySession,
-        from: 'relay-auth-c',
+        from: RC,
         transferId: 'forged-meta',
         fileName: 'f.bin',
         fileSize: 1,
@@ -886,7 +1193,7 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       ra.client.send('text', { ...relaySession, text: syntheticText });
       const textMessage = await rb.client.waitForPayload('text');
       expect(textMessage.text).toBe(syntheticText);
-      expect(textMessage.from).toBe('relay-auth-a');
+      expect(textMessage.from).toBe(RA);
       expect(textMessage.sessionId).toBe(relayPair.sessionId);
 
       const payloadAtoB = makeBytes(180 * 1024 + 17, 0xabcd);
@@ -982,8 +1289,8 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       expect(reconnectPair.sessionId).not.toBe(relayPair.sessionId);
       ra.client.send('text', {
         sessionId: reconnectPair.sessionId,
-        from: 'relay-auth-a',
-        to: 'relay-auth-b',
+        from: RA,
+        to: RB,
         text: 'reconnected text',
       });
       const reconnectedText = await rb.client.waitForPayload('text');
@@ -992,8 +1299,8 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       await ra.client.waitForError('FORBIDDEN_SESSION');
       ra.client.send('file-chunk', {
         sessionId: reconnectPair.sessionId,
-        from: 'relay-auth-a',
-        to: 'relay-auth-b',
+        from: RA,
+        to: RB,
         transferId: 'inflight',
         chunk: Buffer.from('x').toString('base64'),
         chunkIndex: 0,
@@ -1006,8 +1313,8 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       expect(closedDisconnect.reason).toBe('peer-disconnected');
       ra.client.send('text', {
         sessionId: reconnectPair.sessionId,
-        from: 'relay-auth-a',
-        to: 'relay-auth-b',
+        from: RA,
+        to: RB,
         text: 'after peer close',
       });
       await ra.client.waitForError('NOT_PAIRED');
@@ -1054,19 +1361,161 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
     }
   });
 
+
+  test('configuration conflicts fail closed: public mode cannot enable discovery; PUBLIC_MODE=false alone stays public', async () => {
+    const explicitConflict = await expectConfigFailure({
+      PUBLIC_MODE: 'true',
+      TRUSTED_LAN_DISCOVERY: 'true',
+    });
+    expect(explicitConflict.exitCode).not.toBe(0);
+    expect(explicitConflict.output).toMatch(/Conflicting configuration/);
+    expect(explicitConflict.output).toMatch(/PUBLIC_MODE=false/);
+
+    const defaultConflict = await expectConfigFailure({
+      PUBLIC_MODE: '',
+      TRUSTED_LAN_DISCOVERY: 'true',
+    });
+    expect(defaultConflict.exitCode).not.toBe(0);
+    expect(defaultConflict.output).toMatch(/Conflicting configuration/);
+
+    const publicFalseOnly = await startBackend({
+      PUBLIC_MODE: 'false',
+      TRUSTED_LAN_DISCOVERY: 'false',
+    });
+    let client: RawClient | null = null;
+    try {
+      client = await RawClient.connect(publicFalseOnly.port, '/signal');
+      const hello = await client.waitForPayload('hello');
+      expect(hello.publicMode).toBe(true);
+      expect(hello.discoveryEnabled).toBe(false);
+      client.send('register', { deviceId: 'ignored-id', displayName: 'Isolated' });
+      const ack = await client.waitForPayload('register-ack');
+      expect(ack.publicMode).toBe(true);
+      expect(ack.discoveryEnabled).toBe(false);
+      client.send('lan-connect', { to: 'peer-any' });
+      await client.waitForError('DISCOVERY_DISABLED');
+      test.info().annotations.push({
+        type: 'config-fail-closed',
+        description: JSON.stringify({
+          explicitConflictExitCode: explicitConflict.exitCode,
+          defaultPublicConflictExitCode: defaultConflict.exitCode,
+          publicFalseOnlyPublicMode: ack.publicMode,
+          publicFalseOnlyDiscoveryEnabled: ack.discoveryEnabled,
+        }),
+      });
+    } finally {
+      if (client) {
+        await client.close();
+      }
+      await publicFalseOnly.stop();
+    }
+  });
+
+  test('relay idle pruning uses last activity, not creation time', async () => {
+    const clients: RawClient[] = [];
+    try {
+      const ra = await connectRegistered(idleBackend.port, '/ws', 'idle-a', 'Idle A');
+      const rb = await connectRegistered(idleBackend.port, '/ws', 'idle-b', 'Idle B');
+      clients.push(ra.client, rb.client);
+      const pair = await pairByCode(ra.client, rb.client);
+      observedCodes.push(pair.code);
+      const session = { sessionId: pair.sessionId, from: ra.deviceId, to: rb.deviceId };
+      const payload = makeBytes(2 * 64 * 1024, 0x7777);
+      const digest = sha256Hex(payload);
+      const chunk0 = payload.subarray(0, 65536).toString('base64');
+      const chunk1 = payload.subarray(65536).toString('base64');
+
+      ra.client.send('file-meta', {
+        ...session,
+        transferId: 'active-transfer',
+        fileName: 'active.bin',
+        fileSize: payload.length,
+        fileType: 'application/octet-stream',
+        sha256: digest,
+      });
+      await rb.client.waitForPayload('file-meta');
+      ra.client.send('file-chunk', {
+        ...session,
+        transferId: 'active-transfer',
+        chunk: chunk0,
+        chunkIndex: 0,
+        totalChunks: 2,
+      });
+      await rb.client.waitForPayload('file-chunk');
+      await sleep(600);
+      ra.client.send('file-chunk', {
+        ...session,
+        transferId: 'active-transfer',
+        chunk: chunk1,
+        chunkIndex: 1,
+        totalChunks: 2,
+      });
+      await rb.client.waitForPayload('file-chunk');
+      await sleep(600);
+      ra.client.send('file-end', { ...session, transferId: 'active-transfer', sha256: digest });
+      const end = await rb.client.waitForPayload('file-end');
+      expect(end.transferId).toBe('active-transfer');
+
+      ra.client.send('file-meta', {
+        ...session,
+        transferId: 'stale-transfer',
+        fileName: 'stale.bin',
+        fileSize: payload.length,
+        fileType: 'application/octet-stream',
+        sha256: digest,
+      });
+      await rb.client.waitForPayload('file-meta');
+      ra.client.send('file-chunk', {
+        ...session,
+        transferId: 'stale-transfer',
+        chunk: chunk0,
+        chunkIndex: 0,
+        totalChunks: 2,
+      });
+      await rb.client.waitForPayload('file-chunk');
+      await sleep(1300);
+      ra.client.send('file-chunk', {
+        ...session,
+        transferId: 'stale-transfer',
+        chunk: chunk1,
+        chunkIndex: 1,
+        totalChunks: 2,
+      });
+      await ra.client.waitForError('TRANSFER_NOT_FOUND');
+      await sleep(100);
+      expect(rb.client.hasQueued('file-chunk')).toBe(false);
+
+      test.info().annotations.push({
+        type: 'relay-idle-last-activity',
+        description: JSON.stringify({
+          idleTtlMs: 1000,
+          pruneIntervalMs: 100,
+          activeTransferSurvivedOverTtlWithChunkActivity: true,
+          staleTransferPrunedAfterIdle: 'TRANSFER_NOT_FOUND',
+        }),
+      });
+    } finally {
+      await Promise.all(clients.map((client) => client.close()));
+    }
+  });
+
   test('trusted LAN discovery is explicit-only; discovery, LAN pairing, and forged-message checks', async () => {
     const clients: RawClient[] = [];
     try {
       const publicA = await connectRegistered(publicBackend.port, '/signal', 'lan-off-a', 'Off A');
       const publicB = await connectRegistered(publicBackend.port, '/signal', 'lan-off-b', 'Off B');
       clients.push(publicA.client, publicB.client);
-      publicA.client.send('lan-connect', { to: 'lan-off-b' });
+      publicA.client.send('lan-connect', { to: publicB.deviceId });
       await publicA.client.waitForError('DISCOVERY_DISABLED');
 
       const a = await connectRegistered(lanBackend.port, '/signal', 'lan-a', 'LAN Alice');
       const b = await connectRegistered(lanBackend.port, '/signal', 'lan-b', 'LAN Bob');
       const c = await connectRegistered(lanBackend.port, '/signal', 'lan-c', 'LAN Carol');
       clients.push(a.client, b.client, c.client);
+      const A = a.deviceId;
+      const B = b.deviceId;
+      const C = c.deviceId;
+      expect(new Set([A, B, C]).size).toBe(3);
       expect(a.hello.publicMode).toBe(false);
       expect(a.hello.discoveryEnabled).toBe(true);
 
@@ -1078,9 +1527,10 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
             ...client.all.filter((message) => message.type === 'device-list'),
           ];
           for (const candidate of candidates) {
-            const devices = (candidate.payload as any)?.devices || [];
+            const devices =
+              ((candidate.payload as any)?.devices as Array<Record<string, any>>) || [];
             if (devices.length >= 2) {
-              return (candidate.payload as any).devices as Array<Record<string, any>>;
+              return devices;
             }
           }
           await sleep(50);
@@ -1091,11 +1541,12 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       await waitForTwoDevices(b.client);
       await waitForTwoDevices(c.client);
       const serialized = JSON.stringify(devicesA);
-      expect(serialized).toContain('lan-b');
+      expect(serialized).toContain(B);
       expect(serialized).toContain('LAN Bob');
-      expect(serialized).toContain('lan-c');
-      expect(serialized).not.toContain('lan-a');
+      expect(serialized).toContain(C);
+      expect(serialized).not.toContain(A);
       for (const device of devicesA) {
+        expect(device.deviceId).toMatch(/^peer-[a-f0-9]{24}$/);
         expect(Object.keys(device).sort()).toEqual(
           ['deviceId', 'displayName', 'lastSeenAt', 'status']
         );
@@ -1105,7 +1556,7 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       const explicit = await a.client.waitForPayload('device-list');
       expect(explicit.devices).toHaveLength(2);
 
-      a.client.send('lan-connect', { to: 'lan-b' });
+      a.client.send('lan-connect', { to: B });
       const [initiator, responder] = await Promise.all([
         a.client.waitForPayload('pair-established'),
         b.client.waitForPayload('pair-established'),
@@ -1114,22 +1565,22 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       expect(initiator.role).toBe('initiator');
       expect(responder.role).toBe('responder');
       expect(initiator.reason).toBe('trusted-lan');
-      expect(initiator.peer.deviceId).toBe('lan-b');
-      expect(responder.peer.deviceId).toBe('lan-a');
-      c.client.send('lan-connect', { to: 'lan-a' });
+      expect(initiator.peer.deviceId).toBe(B);
+      expect(responder.peer.deviceId).toBe(A);
+      c.client.send('lan-connect', { to: A });
       await c.client.waitForError('PAIRING_UNAVAILABLE');
 
       a.client.send('offer', {
         sessionId: initiator.sessionId,
-        from: 'lan-c',
-        to: 'lan-b',
+        from: C,
+        to: B,
         sdp: { type: 'offer', sdp: 'v=forged' },
       });
       await a.client.waitForError('FORBIDDEN_SOURCE');
       c.client.send('offer', {
         sessionId: initiator.sessionId,
-        from: 'lan-c',
-        to: 'lan-b',
+        from: C,
+        to: B,
         sdp: { type: 'offer', sdp: 'v=unpaired' },
       });
       await c.client.waitForError('NOT_PAIRED');
@@ -1137,27 +1588,27 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       expect(b.client.hasQueued('offer')).toBe(false);
       a.client.send('offer', {
         sessionId: initiator.sessionId,
-        from: 'lan-a',
-        to: 'lan-b',
+        from: A,
+        to: B,
         sdp: { type: 'offer', sdp: 'v=lan-valid' },
       });
       const lanOffer = await b.client.waitForPayload('offer');
-      expect(lanOffer.from).toBe('lan-a');
-      expect(lanOffer.to).toBe('lan-b');
+      expect(lanOffer.from).toBe(A);
+      expect(lanOffer.to).toBe(B);
       a.client.send('peer-disconnect', {
         sessionId: initiator.sessionId,
-        from: 'lan-a',
-        to: 'lan-b',
+        from: A,
+        to: B,
       });
       await b.client.waitForPayload('peer-disconnect');
       a.client.send('offer', {
         sessionId: initiator.sessionId,
-        from: 'lan-a',
-        to: 'lan-b',
+        from: A,
+        to: B,
         sdp: { type: 'offer', sdp: 'v=old-session' },
       });
       await a.client.waitForError('NOT_PAIRED');
-      a.client.send('lan-connect', { to: 'lan-b' });
+      a.client.send('lan-connect', { to: B });
       const [reInit, reResp] = await Promise.all([
         a.client.waitForPayload('pair-established'),
         b.client.waitForPayload('pair-established'),
@@ -1169,14 +1620,18 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       const rb = await connectRegistered(lanBackend.port, '/ws', 'lan-relay-b', 'LAN Relay B');
       const rc = await connectRegistered(lanBackend.port, '/ws', 'lan-relay-c', 'LAN Relay C');
       clients.push(ra.client, rb.client, rc.client);
+      const RA = ra.deviceId;
+      const RB = rb.deviceId;
+      const RC = rc.deviceId;
       const waitForRelayList = async (client: RawClient) => {
         const started = Date.now();
         while (Date.now() - started < 4000) {
           const candidates = client.all.filter((message) => message.type === 'client-list');
           for (const candidate of candidates) {
-            const list = (candidate.payload as any)?.clients || [];
+            const list =
+              ((candidate.payload as any)?.clients as Array<Record<string, any>>) || [];
             if (list.length >= 2) {
-              return list as Array<Record<string, any>>;
+              return list;
             }
           }
           await sleep(50);
@@ -1186,13 +1641,14 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       const relayList = await waitForRelayList(ra.client);
       await waitForRelayList(rb.client);
       await waitForRelayList(rc.client);
-      expect(JSON.stringify(relayList)).toContain('lan-relay-b');
-      expect(JSON.stringify(relayList)).not.toContain('lan-relay-a');
+      expect(JSON.stringify(relayList)).toContain(RB);
+      expect(JSON.stringify(relayList)).not.toContain(RA);
       for (const item of relayList) {
+        expect(String(item.clientId)).toMatch(/^peer-[a-f0-9]{24}$/);
         expect(Object.keys(item).sort()).toEqual(['clientId', 'connectedAt', 'name']);
       }
 
-      ra.client.send('lan-connect', { to: 'lan-relay-b' });
+      ra.client.send('lan-connect', { to: RB });
       const [relayInit, relayResp] = await Promise.all([
         ra.client.waitForPayload('pair-established'),
         rb.client.waitForPayload('pair-established'),
@@ -1200,36 +1656,36 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
       expect(relayInit.sessionId).toBe(relayResp.sessionId);
       ra.client.send('text', {
         sessionId: relayInit.sessionId,
-        from: 'lan-relay-a',
-        to: 'lan-relay-b',
+        from: RA,
+        to: RB,
         text: 'lan relay text',
       });
       const text = await rb.client.waitForPayload('text');
       expect(text.text).toBe('lan relay text');
       rc.client.send('text', {
         sessionId: relayInit.sessionId,
-        from: 'lan-relay-a',
-        to: 'lan-relay-b',
+        from: RA,
+        to: RB,
         text: 'forged',
       });
       await rc.client.waitForError('NOT_PAIRED');
       ra.client.send('text', {
         sessionId: relayInit.sessionId,
-        from: 'lan-relay-c',
-        to: 'lan-relay-b',
+        from: RC,
+        to: RB,
         text: 'forged source',
       });
       await ra.client.waitForError('FORBIDDEN_SOURCE');
       ra.client.send('peer-disconnect', {
         sessionId: relayInit.sessionId,
-        from: 'lan-relay-a',
-        to: 'lan-relay-b',
+        from: RA,
+        to: RB,
       });
       await rb.client.waitForPayload('peer-disconnect');
       rb.client.send('text', {
         sessionId: relayInit.sessionId,
-        from: 'lan-relay-b',
-        to: 'lan-relay-a',
+        from: RB,
+        to: RA,
         text: 'after',
       });
       await rb.client.waitForError('NOT_PAIRED');
@@ -1242,6 +1698,7 @@ test.describe('Public-mode pairing and session authorization protocol', () => {
           lanDiscoveryEnabled: a.hello.discoveryEnabled,
           lanP2PDeviceListCount: devicesA.length,
           lanRelayClientListCount: relayList.length,
+          lanDeviceIdsServerIssued: true,
           lanPairingReason: initiator.reason,
           lanForgedRejection: 'FORBIDDEN_SOURCE',
           lanReconnectNewSession: reInit.sessionId !== initiator.sessionId,
