@@ -374,6 +374,12 @@ async function expectTokenRejected(
   });
 }
 
+async function navigateFullReload(page: Page, url: string): Promise<void> {
+  await page.evaluate((target) => window.history.replaceState(null, '', target), url);
+  await page.reload();
+  await page.waitForSelector('h1', { timeout: 10000 });
+}
+
 async function waitForNoHash(page: Page): Promise<void> {
   await page.waitForFunction(() => !window.location.hash.includes('pair='), undefined, {
     timeout: 8000,
@@ -1122,6 +1128,95 @@ test.describe('Phase 1 browser acceptance: QR pairing, TTL UI, disconnect grace,
         a.context.close().catch(() => undefined),
         b.context.close().catch(() => undefined),
         a2?.context.close().catch(() => undefined),
+      ]);
+    }
+  });
+
+  test('same-tab QR navigation clears existing other-mode session before auto-resume/QR pairing (no two live sessions)', async () => {
+    const baseUrl = `http://127.0.0.1:${qrBackend.port}`;
+    const relayA = await openClient(browser, baseUrl, 'CROSS-RELAY-A', UA_A);
+    const relayB = await openClient(browser, baseUrl, 'CROSS-RELAY-B', UA_B);
+    const p2pC = await openClient(browser, baseUrl, 'CROSS-P2P-C', UA_C);
+    let relayD: Client | null = null;
+    try {
+      await Promise.all([
+        waitRegistered(relayA.page, 'registered'),
+        waitRegistered(relayB.page, 'registered'),
+        waitRegistered(p2pC.page, 'register-ack'),
+      ]);
+      // Existing Relay session on relayA.
+      const relayCode = await generateCode(relayA.page);
+      observedCodes.push(relayCode);
+      await enterCode(relayB.page, relayCode);
+      await waitConnectedUi(relayA, relayB, 10000);
+      const relayTokenA = await readStoredToken(relayA.page, 'fastshare-relay-resume-token');
+      expect(relayTokenA).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      observedTokens.push(relayTokenA!);
+
+      // P2P code from p2pC.
+      await switchToP2P(p2pC.page);
+      const p2pCode = await generateCode(p2pC.page);
+      observedCodes.push(p2pCode);
+      const p2pQrUrl = `${baseUrl}/#pair=${p2pCode}&mode=p2p`;
+
+      // Same-tab full navigation to the P2P QR URL while relayA still has a
+      // Relay resume token in sessionStorage. The Relay session must be
+      // cleared/unpaired instead of auto-resumed alongside the new P2P pair.
+      await navigateFullReload(relayA.page, p2pQrUrl);
+      await waitConnectedUi(relayA, p2pC, 15000);
+      await waitForNoHash(relayA.page);
+      expect(await relayA.page.locator('.app').getAttribute('data-mode')).toBe('p2p');
+      expect(await readStoredToken(relayA.page, 'fastshare-relay-resume-token')).toBeNull();
+      const incomingA = await relayA.page.evaluate(
+        () => ((window as any).__incoming || []) as Array<{ type: string }>
+      );
+      expect(incomingA.some((entry) => entry.type === 'pair-resumed')).toBe(false);
+      await Promise.all([waitForOpenChannels(relayA.page, 15000), waitForOpenChannels(p2pC.page, 15000)]);
+      await relayA.page.locator('.shared-textarea').fill('cross-mode-p2p-text');
+      expect(await waitForSharedText(p2pC.page, 'cross-mode-p2p-text')).toBe(true);
+      // Relay peer B must not remain connected to relayA (no second live session).
+      await relayB.page.waitForFunction(
+        () =>
+          !document.querySelector('.connected-device') &&
+          (!!document.querySelector('.session-waiting') || !!document.querySelector('.short-code-section')),
+        undefined,
+        { timeout: 8000 }
+      );
+
+      // Reverse direction: p2pC (now paired over P2P) navigates to a Relay QR
+      // URL in the same tab; its P2P session/token must be cleared first.
+      relayD = await openClient(browser, baseUrl, 'CROSS-RELAY-D', UA_A);
+      await waitRegistered(relayD.page, 'registered');
+      const relayCode2 = await generateCode(relayD.page);
+      observedCodes.push(relayCode2);
+      const relayQrUrl = `${baseUrl}/#pair=${relayCode2}&mode=relay`;
+      await navigateFullReload(p2pC.page, relayQrUrl);
+      await waitConnectedUi(p2pC, relayD, 15000);
+      await waitForNoHash(p2pC.page);
+      expect(await p2pC.page.locator('.app').getAttribute('data-mode')).toBe('relay');
+      expect(await readStoredToken(p2pC.page, 'fastshare-p2p-resume-token')).toBeNull();
+      const incomingC = await p2pC.page.evaluate(
+        () => ((window as any).__incoming || []) as Array<{ type: string }>
+      );
+      expect(incomingC.some((entry) => entry.type === 'pair-resumed')).toBe(false);
+      await p2pC.page.locator('.shared-textarea').fill('cross-mode-relay-text');
+      expect(await waitForSharedText(relayD.page, 'cross-mode-relay-text')).toBe(true);
+      // Previous P2P peer (relayA) is not connected to p2pC anymore.
+      await relayA.page.waitForFunction(
+        () => !document.querySelector('.connected-device'),
+        undefined,
+        { timeout: 8000 }
+      );
+      expect(relayA.pageErrors).toEqual([]);
+      expect(relayB.pageErrors).toEqual([]);
+      expect(p2pC.pageErrors).toEqual([]);
+      expect(relayD.pageErrors).toEqual([]);
+    } finally {
+      await Promise.all([
+        relayA.context.close().catch(() => undefined),
+        relayB.context.close().catch(() => undefined),
+        p2pC.context.close().catch(() => undefined),
+        relayD?.context.close().catch(() => undefined),
       ]);
     }
   });

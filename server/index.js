@@ -711,6 +711,7 @@ export class FileTransferServer {
       this.sendError(conn, 'NOT_REGISTERED', 'Register before verifying a code', 'verify-short-code');
       return;
     }
+    let waitingMembership = null;
     if (conn.session) {
       const membership = this.getAttachedMembership(conn);
       if (!membership || this.isMemberAttached(membership.session, membership.otherSlot)) {
@@ -718,8 +719,10 @@ export class FileTransferServer {
         return;
       }
       // A client still attached to a retained waiting session (e.g. an old
-      // client without a resume token) may abandon it by verifying a new code.
-      this.endSession(membership.session, 'new-pairing', { notify: false });
+      // client without a resume token) may verify a new code, but the waiting
+      // session is only abandoned after verification succeeds (or explicit
+      // peer-disconnect); failed attempts keep the waiting session/tokens.
+      waitingMembership = membership;
     }
 
     const now = Date.now();
@@ -842,7 +845,11 @@ export class FileTransferServer {
     }
 
     // Atomic one-time claim: consume the code and bind both authenticated sockets
-    // before any further message can be processed.
+    // before any further message can be processed. A retained waiting session
+    // is abandoned only now, after all verification checks passed.
+    if (waitingMembership && !waitingMembership.session.closed) {
+      this.endSession(waitingMembership.session, 'new-pairing', { notify: false });
+    }
     this.removeCodeEntry(entry);
     this.usedCodeHashes.set(hash, { expiresAt: entry.expiresAt, endpoint: entry.endpoint });
 

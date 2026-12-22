@@ -69,6 +69,7 @@ export default function App() {
     readPairFromHash()
   );
   const pairSubmitStartedRef = useRef(false);
+  const qrSessionsClearedRef = useRef(false);
 
   const cryptoCapabilities = detectCryptoCapabilities();
 
@@ -79,6 +80,18 @@ export default function App() {
   const modeDisconnectGraceMs =
     mode === 'relay' ? relayDisconnectGraceMs : p2pDisconnectGraceMs;
   const modeRegistered = mode === 'relay' ? relayRegistered : p2pRegistered;
+
+  useEffect(() => {
+    if (!pendingPair || qrSessionsClearedRef.current) {
+      return;
+    }
+    qrSessionsClearedRef.current = true;
+    // Opening a QR pairing link is an explicit new-pairing intent. Clear any
+    // existing session/token in BOTH modes before the hooks can auto-resume
+    // them, so a full-page reload with a QR URL cannot leave two live sessions.
+    relayUnpair();
+    p2pDisconnect();
+  }, [pendingPair, relayUnpair, p2pDisconnect]);
 
   useEffect(() => {
     if (pendingPair?.mode && pendingPair.mode !== mode) {
