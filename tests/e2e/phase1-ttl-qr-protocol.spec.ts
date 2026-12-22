@@ -796,6 +796,255 @@ test.describe('Phase 1: TTL semantics, reconnect grace, resume tokens, QR payloa
     }
   });
 
+  test('wrong-endpoint code attempts do not burn codes; waiting attached client can verify a new code', async () => {
+    const clients: RawClient[] = [];
+    try {
+      const owner = await connectRegistered(graceBackend.port, '/signal', 'ep-owner', 'EP Owner');
+      clients.push(owner.client);
+      owner.client.send('generate-short-code', {});
+      const generated = await owner.client.waitForPayload('short-code-generated');
+      observedCodes.push(generated.shortCode);
+
+      // Repeated wrong-endpoint submissions of a valid code are rejected as
+      // invalid without counting per-code failures or burning the code.
+      for (let index = 0; index < 5; index += 1) {
+        const wrongEndpoint = await connectRegistered(
+          graceBackend.port,
+          '/ws',
+          `ep-wrong-${index}`,
+          `EP Wrong ${index}`
+        );
+        clients.push(wrongEndpoint.client);
+        wrongEndpoint.client.send('verify-short-code', { shortCode: generated.shortCode });
+        const error = await wrongEndpoint.client.waitForError();
+        expect(error.code).toBe('SHORT_CODE_INVALID');
+        expect(wrongEndpoint.client.hasQueued('short-code-verified')).toBe(false);
+      }
+
+      // The valid code is still usable on its own endpoint.
+      const verifier = await connectRegistered(graceBackend.port, '/signal', 'ep-verifier', 'EP Verifier');
+      clients.push(verifier.client);
+      verifier.client.send('verify-short-code', { shortCode: generated.shortCode });
+      const [verified, established] = await Promise.all([
+        verifier.client.waitForPayload('short-code-verified'),
+        owner.client.waitForPayload('pair-established'),
+      ]);
+      observedTokens.push(verified.resumeToken, established.resumeToken);
+      expect(verified.sessionId).toBe(established.sessionId);
+
+      // Wrong-endpoint replay of a used code does not count as a per-code
+      // failure; the same-endpoint replay still returns SHORT_CODE_USED.
+      const wrongReplay = await connectRegistered(graceBackend.port, '/ws', 'ep-wrong-used', 'EP Wrong Used');
+      clients.push(wrongReplay.client);
+      wrongReplay.client.send('verify-short-code', { shortCode: generated.shortCode });
+      const wrongReplayError = await wrongReplay.client.waitForError();
+      expect(wrongReplayError.code).toBe('SHORT_CODE_INVALID');
+      const rightReplay = await connectRegistered(
+        graceBackend.port,
+        '/signal',
+        'ep-right-used',
+        'EP Right Used'
+      );
+      clients.push(rightReplay.client);
+      rightReplay.client.send('verify-short-code', { shortCode: generated.shortCode });
+      await rightReplay.client.waitForError('SHORT_CODE_USED');
+
+      // Old-client fallback: a connection still attached to a retained waiting
+      // session (no resume token available) can verify a new code; this
+      // abandons the waiting session and establishes a new one.
+      const pairOwner = await connectRegistered(graceBackend.port, '/signal', 'ep-pair-owner', 'EP Pair Owner');
+      const pairVerifier = await connectRegistered(
+        graceBackend.port,
+        '/signal',
+        'ep-pair-verifier',
+        'EP Pair Verifier'
+      );
+      clients.push(pairOwner.client, pairVerifier.client);
+      const pair = await pairByCode(pairOwner.client, pairVerifier.client);
+      observedCodes.push(pair.code);
+      observedTokens.push(pair.ownerToken, pair.verifierToken);
+      await pairOwner.client.close();
+      const waiting = await pairVerifier.client.waitForPayload('peer-disconnect');
+      expect(waiting.sessionRetained).toBe(true);
+
+      const freshOwner = await connectRegistered(graceBackend.port, '/signal', 'ep-fresh-owner', 'EP Fresh Owner');
+      clients.push(freshOwner.client);
+      freshOwner.client.send('generate-short-code', {});
+      const freshCode = await freshOwner.client.waitForPayload('short-code-generated');
+      observedCodes.push(freshCode.shortCode);
+      pairVerifier.client.send('verify-short-code', { shortCode: freshCode.shortCode });
+      const [freshVerified, freshEstablished] = await Promise.all([
+        pairVerifier.client.waitForPayload('short-code-verified'),
+        freshOwner.client.waitForPayload('pair-established'),
+      ]);
+      observedTokens.push(freshVerified.resumeToken, freshEstablished.resumeToken);
+      expect(freshVerified.sessionId).toBe(freshEstablished.sessionId);
+      expect(freshVerified.sessionId).not.toBe(pair.sessionId);
+
+      // The abandoned session and its tokens are gone.
+      const oldOwnerReplay = await resumeFromFreshConnection(
+        graceBackend.port,
+        '/signal',
+        pair.ownerToken,
+        'ep-old-owner-replay',
+        'EP Old Owner Replay'
+      );
+      clients.push(oldOwnerReplay.client);
+      expect(oldOwnerReplay.error?.code).toBe('RESUME_TOKEN_INVALID');
+      const oldVerifierReplay = await resumeFromFreshConnection(
+        graceBackend.port,
+        '/signal',
+        pair.verifierToken,
+        'ep-old-verifier-replay',
+        'EP Old Verifier Replay'
+      );
+      clients.push(oldVerifierReplay.client);
+      expect(oldVerifierReplay.error?.code).toBe('RESUME_TOKEN_INVALID');
+      pairVerifier.client.send('offer', {
+        sessionId: pair.sessionId,
+        from: pairVerifier.deviceId,
+        to: pairOwner.deviceId,
+        sdp: { type: 'offer', sdp: 'v=old-waiting-session' },
+      });
+      await pairVerifier.client.waitForError('FORBIDDEN_SESSION');
+    } finally {
+      await Promise.all(clients.map((client) => client.close()));
+    }
+  });
+
+  test('transport-lost marks P2P session waiting without revoking tokens; explicit unpair still revokes immediately', async () => {
+    const clients: RawClient[] = [];
+    try {
+      const a = await connectRegistered(graceBackend.port, '/signal', 'tl-a', 'Transport A');
+      const b = await connectRegistered(graceBackend.port, '/signal', 'tl-b', 'Transport B');
+      clients.push(a.client, b.client);
+      const pair = await pairByCode(a.client, b.client);
+      observedCodes.push(pair.code);
+      observedTokens.push(pair.ownerToken, pair.verifierToken);
+
+      // Wrong endpoint / invalid payloads are rejected.
+      const relayProbe = await RawClient.connect(graceBackend.port, '/ws');
+      clients.push(relayProbe);
+      await relayProbe.waitForPayload('hello');
+      relayProbe.send('transport-lost', {});
+      await relayProbe.waitForError('INVALID_FORMAT');
+
+      a.client.send('transport-lost', {
+        sessionId: 'wrong-session',
+        from: a.deviceId,
+        to: b.deviceId,
+        reason: 'webrtc-disconnected',
+      });
+      await a.client.waitForError('FORBIDDEN_SESSION');
+      a.client.send('transport-lost', {
+        sessionId: pair.sessionId,
+        from: b.deviceId,
+        to: b.deviceId,
+        reason: 'webrtc-disconnected',
+      });
+      await a.client.waitForError('FORBIDDEN_SOURCE');
+      a.client.send('transport-lost', {
+        sessionId: pair.sessionId,
+        from: a.deviceId,
+        to: a.deviceId,
+        reason: 'webrtc-disconnected',
+      });
+      await a.client.waitForError('FORBIDDEN_TARGET');
+
+      // Valid transport-lost: peer is notified and session waits without
+      // forwarding or revoking tokens; grace does not start while WS stays up.
+      a.client.send('transport-lost', {
+        sessionId: pair.sessionId,
+        from: a.deviceId,
+        to: b.deviceId,
+        reason: 'webrtc-disconnected',
+      });
+      const peerWaiting = await b.client.waitForPayload('peer-disconnect');
+      expect(peerWaiting.sessionId).toBe(pair.sessionId);
+      expect(peerWaiting.from).toBe(a.deviceId);
+      expect(peerWaiting.to).toBe(b.deviceId);
+      expect(peerWaiting.reason).toBe('webrtc-disconnected');
+      expect(peerWaiting.sessionRetained).toBe(true);
+      expect(peerWaiting.peerConnected).toBe(false);
+      expect(peerWaiting.graceUntil).toBeNull();
+
+      a.client.send('offer', {
+        sessionId: pair.sessionId,
+        from: a.deviceId,
+        to: b.deviceId,
+        sdp: { type: 'offer', sdp: 'v=transport-waiting' },
+      });
+      await a.client.waitForError('NOT_PAIRED');
+      b.client.send('offer', {
+        sessionId: pair.sessionId,
+        from: b.deviceId,
+        to: a.deviceId,
+        sdp: { type: 'offer', sdp: 'v=transport-waiting' },
+      });
+      await b.client.waitForError('NOT_PAIRED');
+
+      // Stay past the 2s grace window while both WebSockets remain attached:
+      // the session must not expire and tokens remain valid.
+      await sleep(2400);
+      a.client.send('offer', {
+        sessionId: pair.sessionId,
+        from: a.deviceId,
+        to: b.deviceId,
+        sdp: { type: 'offer', sdp: 'v=still-waiting' },
+      });
+      await a.client.waitForError('NOT_PAIRED');
+
+      // One WebSocket drops, then resumes with its token: transportWaiting is
+      // cleared and signaling works again.
+      await a.client.close();
+      const closedWaiting = await b.client.waitForPayload('peer-disconnect');
+      expect(closedWaiting.sessionRetained).toBe(true);
+      const resumedA = await resumeFromFreshConnection(
+        graceBackend.port,
+        '/signal',
+        pair.ownerToken,
+        'tl-a-resumed',
+        'Transport A'
+      );
+      clients.push(resumedA.client);
+      expect(resumedA.result?.sessionId).toBe(pair.sessionId);
+      expect(resumedA.result?.peerConnected).toBe(true);
+      observedTokens.push(resumedA.result!.resumeToken);
+      const peerResumed = await b.client.waitForPayload('peer-resumed');
+      expect(peerResumed.sessionId).toBe(pair.sessionId);
+      resumedA.client.send('offer', {
+        sessionId: pair.sessionId,
+        from: a.deviceId,
+        to: b.deviceId,
+        sdp: { type: 'offer', sdp: 'v=after-transport-resume' },
+      });
+      const forwarded = await b.client.waitForPayload('offer');
+      expect(forwarded.sessionId).toBe(pair.sessionId);
+      expect(forwarded.from).toBe(a.deviceId);
+
+      // Explicit unpair still revokes immediately (no grace) and kills tokens.
+      resumedA.client.send('peer-disconnect', {
+        sessionId: pair.sessionId,
+        from: a.deviceId,
+        to: b.deviceId,
+        reason: 'user-unpair',
+      });
+      const explicit = await b.client.waitForPayload('peer-disconnect');
+      expect(explicit.sessionRetained).toBe(false);
+      const replay = await resumeFromFreshConnection(
+        graceBackend.port,
+        '/signal',
+        resumedA.result!.resumeToken,
+        'tl-a-replay',
+        'Transport A Replay'
+      );
+      clients.push(replay.client);
+      expect(replay.error?.code).toBe('RESUME_TOKEN_INVALID');
+    } finally {
+      await Promise.all(clients.map((client) => client.close()));
+    }
+  });
+
   test('grace=0 disables reconnect grace once both peers are disconnected', async () => {
     const clients: RawClient[] = [];
     try {

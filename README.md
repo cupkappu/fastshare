@@ -14,10 +14,12 @@ server-issued, short-lived, single-use code.
   failure cap plus per-connection sliding verify window, atomic single-use
   claim, replay protection. The pairing panel shows a locally generated QR
   (bundled `qrcode-generator`, no external QR service) encoding
-  `<origin>/#pair=<CODE>` (URL fragment, never query string) with manual code
-  entry/copy as fallback. A phone/system camera opens the URL; after WebSocket
-  registration the page auto-submits the code and removes the fragment via
-  `history.replaceState`.
+  `<origin>/#pair=<CODE>&mode=p2p|relay` (URL fragment, never query string)
+  with manual code entry/copy as fallback. A phone/system camera opens the URL;
+  the page switches to the encoded mode/endpoint first, waits for that
+  endpoint's WebSocket registration, auto-submits the code on the matching
+  endpoint, and removes the fragment via `history.replaceState`. Wrong-endpoint
+  code attempts are rejected without burning the valid code.
 - **Explicit TTL semantics**: T1 code TTL applies only to unpaired one-time
   codes/QR; T2 active paired sessions have **no TTL** and are never expired or
   disconnected by time; T3 `DISCONNECT_GRACE_SECONDS` (default 300 s, 0–3600 s,
@@ -43,11 +45,12 @@ server-issued, short-lived, single-use code.
   disconnect/unpair/reconnect clears both authorizations, old codes, and
   in-flight transfers.
 - **Cleanup on disconnect**: explicit Disconnect/Unpair drops pairing state
-  immediately; transient socket loss keeps a waiting/grace session and lets the
-  peer auto-resume with its token (or fall back to a fresh code/QR when no
-  token is available/valid). The frontend closes old RTC peer
-  connections/data channels and discards partial transfers to visible `Error`
-  states on either path.
+  immediately; transient socket loss or P2P WebRTC transport
+  `disconnected`/`failed`/`closed` keeps a waiting session (P2P transport loss
+  sends `transport-lost`, not `peer-disconnect`) and lets the peer auto-resume
+  with its token (or fall back to a fresh code/QR when no token is
+  available/valid). The frontend closes old RTC peer connections/data channels
+  and discards partial transfers to visible `Error` states on either path.
 - **Explicit trusted LAN discovery**: legacy discovery/list/broadcast behavior is
   retained only when both `PUBLIC_MODE=false` and `TRUSTED_LAN_DISCOVERY=true`
   are configured deliberately. LAN pairing still creates a server-authoritative
@@ -203,15 +206,17 @@ binding on an untrusted network.
 
 1. On device B choose **Generate Short Code**. The server issues a one-time code
    in `XXXXXX-YY` format (cryptographically random) and displays a locally
-   generated QR for `<current origin>/#pair=<CODE>` as the primary view, plus
-   the manual code, copy button, TTL countdown (e.g. `Expires in: 120s`), and
-   revoke button.
-2. On device A either scan the QR with the system camera (opens
-   `<origin>/#pair=<CODE>`; after WebSocket registration the page reads the
-   fragment, auto-submits `verify-short-code`, and removes the fragment with
-   `history.replaceState`) or choose **Enter Code** and type the code manually.
-   There is no in-app camera scanner in this phase; the fragment is never sent
-   to the server/access logs.
+   generated QR for `<current origin>/#pair=<CODE>&mode=p2p|relay` as the
+   primary view, plus the manual code, copy button, TTL countdown (e.g.
+   `Expires in: 120s`), and revoke button. `mode` is the current UI mode
+   (`p2p` or `relay`) that issued the code.
+2. On device A either scan the QR with the system camera (opens the URL; the
+   page switches to the encoded mode/endpoint, waits for that endpoint's
+   WebSocket registration, reads `#pair=CODE&mode=...`, auto-submits
+   `verify-short-code` on the matching endpoint, and removes the fragment with
+   `history.replaceState`) or choose **Enter Code** and type the code manually
+   (manual entry always uses the current UI mode). There is no in-app camera
+   scanner in this phase; the fragment is never sent to the server/access logs.
 3. The server atomically consumes the code and binds A and B's actual
    WebSocket connections into one session. Both sides receive a `sessionId`,
    peer display metadata, and their own one-time `resumeToken` only after this
@@ -277,7 +282,8 @@ re-registration cannot change identity.
 
 - Common: `register`, `generate-short-code`, `verify-short-code`,
   `revoke-short-code`, `resume-session`, `lan-connect` (explicit LAN only),
-  `peer-disconnect`, `heartbeat`.
+  `transport-lost` (`/signal` only, transient P2P transport waiting),
+  `peer-disconnect` (explicit unpair), `heartbeat`.
 - Pairing/resume results: `pair-established`/`short-code-verified` each carry
   only that peer's own `resumeToken`; `pair-resumed` carries the rotated token,
   restored server-issued `deviceId`, and `peerConnected`; `peer-resumed` tells
@@ -288,9 +294,10 @@ re-registration cannot change identity.
 - Relay (`/ws`): `clients` (empty in public mode), `text`, `file-meta`,
   `file-chunk`, `file-end`, `file-cancel`; all require the paired session,
   matching peer/session, and server-authoritative transfer ownership.
-- Explicit `peer-disconnect` revokes immediately (no grace); socket close is a
-  transient disconnect that retains the session waiting/grace with hashed
-  one-time resume tokens. Grace expiry cleans session/transfers/tokens.
+- Explicit `peer-disconnect` revokes immediately (no grace); socket close and
+  P2P `transport-lost` are transient and retain the session waiting/grace with
+  hashed one-time resume tokens. Wrong-endpoint code verifies do not count
+  per-code failures/burn the code. Grace expiry cleans session/transfers/tokens.
 
 See `specs/001-webrtc-file-share/contracts/signaling-api.md` for the v2 contract
 and error codes.
@@ -338,11 +345,15 @@ and error codes.
   wrong-endpoint, malformed, and already-attached presentations are rejected
   without leaking session/peer metadata (`RESUME_TOKEN_INVALID`,
   `RESUME_EXPIRED`, `RESUME_ALREADY_ATTACHED`).
-- **QR pairing**: payload is `<origin>/#pair=<CODE>` (fragment, not query);
-  QR is generated locally by the bundled `qrcode-generator` (no external
-  network call); short codes stay hashed/single-use/TTL/attempt-limited and are
-  never logged. After registration the page auto-submits and removes the
-  fragment via `history.replaceState`.
+- **QR pairing**: payload is `<origin>/#pair=<CODE>&mode=p2p|relay` (fragment,
+  not query); QR is generated locally by the bundled `qrcode-generator` (no
+  external network call); short codes stay hashed/single-use/TTL/attempt-limited
+  and are never logged. The scanning page switches to the encoded mode/endpoint
+  before auto-submitting after registration, and removes the fragment via
+  `history.replaceState`. A valid code presented on the wrong endpoint is
+  rejected as `SHORT_CODE_INVALID` without counting a per-code failure or
+  burning the code (the per-connection verify window still applies), so
+  wrong-mode scans cannot DoS a valid code.
 - **No IP/proxy dependency**: no `remoteAddress`, `X-Forwarded-*`, or proxy
   header is used for auth or rate limits.
 - **No code logging**: server and client log only message/event types, never
@@ -380,10 +391,13 @@ a local temp file for the no-code-log check.
      (e.g. `Expires in: 120s`), locally generated QR (no external network
      request), manual code/copy/revoke controls, and that neither code nor
      resume token appears in server or browser console logs or URLs.
-   - Open `<origin>/#pair=<CODE>` on A (simulating a camera scan); confirm it
-     auto-submits after registration, connects, and removes the fragment; test
-     expired/used/invalid/max-attempts links show clear errors and manual entry/
-     regenerate still works.
+   - Open the QR URL `<origin>/#pair=<CODE>&mode=relay|p2p>` on A (simulating a
+     camera scan); confirm it switches to the encoded mode/endpoint, auto-submits
+     after that endpoint's registration, connects, and removes the fragment;
+     test expired/used/invalid/max-attempts links show clear errors and manual
+     entry/regenerate still works. Open a P2P code with `mode=relay` repeatedly
+     and confirm it is rejected without burning the code, then scan the correct
+     `mode=p2p` URL and confirm it pairs.
    - From C submit wrong codes repeatedly; confirm attempt limit
      (`MAX_ATTEMPTS_REACHED`).
    - Expire a code (use isolated test server `PAIRING_CODE_TTL_SECONDS=1` and

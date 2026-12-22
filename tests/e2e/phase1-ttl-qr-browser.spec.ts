@@ -298,6 +298,26 @@ async function switchToP2P(page: Page): Promise<void> {
   await page.waitForSelector('.p2p-device-section', { timeout: 5000 });
 }
 
+async function forcePeerConnectionState(
+  page: Page,
+  state: 'disconnected' | 'failed' | 'closed'
+): Promise<void> {
+  await page.evaluate((targetState) => {
+    const pcs = (((window as any).__pcs || []) as RTCPeerConnection[]).slice();
+    const pc =
+      [...pcs].reverse().find((candidate) => candidate.connectionState === 'connected') ||
+      pcs[pcs.length - 1];
+    if (!pc) {
+      throw new Error('No RTCPeerConnection found');
+    }
+    Object.defineProperty(pc, 'connectionState', {
+      configurable: true,
+      get: () => targetState,
+    });
+    pc.dispatchEvent(new Event('connectionstatechange'));
+  }, state);
+}
+
 async function readErrorText(page: Page): Promise<string | null> {
   const error = page.locator('.error-message');
   if ((await error.count()) === 0) {
@@ -363,6 +383,7 @@ async function waitForNoHash(page: Page): Promise<void> {
 let shortBackend: Backend;
 let qrBackend: Backend;
 let zeroBackend: Backend;
+let transportBackend: Backend;
 let browser: Browser;
 let browserServer: Awaited<ReturnType<typeof chromium.launchServer>> | null = null;
 const observedCodes: string[] = [];
@@ -421,6 +442,16 @@ test.describe('Phase 1 browser acceptance: QR pairing, TTL UI, disconnect grace,
       DISCONNECT_GRACE_SECONDS: '0',
       TRANSFER_PRUNE_INTERVAL_MS: '100',
     });
+    transportBackend = await startBackend({
+      PUBLIC_MODE: 'true',
+      TRUSTED_LAN_DISCOVERY: 'false',
+      PAIRING_CODE_TTL_SECONDS: '120',
+      PAIRING_CODE_MAX_ATTEMPTS: '5',
+      PAIRING_VERIFY_WINDOW_SECONDS: '60',
+      RELAY_TRANSFER_IDLE_TTL_SECONDS: '1',
+      DISCONNECT_GRACE_SECONDS: '5',
+      TRANSFER_PRUNE_INTERVAL_MS: '100',
+    });
     browserServer = await chromium.launchServer({
       headless: true,
       executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
@@ -431,7 +462,12 @@ test.describe('Phase 1 browser acceptance: QR pairing, TTL UI, disconnect grace,
   test.afterAll(async () => {
     // Stop isolated backends first so a slow browser teardown can never leave
     // test servers behind.
-    await Promise.all([shortBackend?.stop(), qrBackend?.stop(), zeroBackend?.stop()]);
+    await Promise.all([
+      shortBackend?.stop(),
+      qrBackend?.stop(),
+      zeroBackend?.stop(),
+      transportBackend?.stop(),
+    ]);
     if (browser) {
       await settleWithin(
         (async () => {
@@ -449,11 +485,13 @@ test.describe('Phase 1 browser acceptance: QR pairing, TTL UI, disconnect grace,
       expect(shortBackend?.logs().includes(code)).toBe(false);
       expect(qrBackend?.logs().includes(code)).toBe(false);
       expect(zeroBackend?.logs().includes(code)).toBe(false);
+      expect(transportBackend?.logs().includes(code)).toBe(false);
     }
     for (const token of observedTokens) {
       expect(shortBackend?.logs().includes(token)).toBe(false);
       expect(qrBackend?.logs().includes(token)).toBe(false);
       expect(zeroBackend?.logs().includes(token)).toBe(false);
+      expect(transportBackend?.logs().includes(token)).toBe(false);
     }
   });
 
@@ -469,7 +507,7 @@ test.describe('Phase 1 browser acceptance: QR pairing, TTL UI, disconnect grace,
       const qr = a.page.locator('.short-code-display .qr-code');
       await expect(qr).toBeVisible();
       const qrPayload = await qr.getAttribute('data-qr-payload');
-      expect(qrPayload).toBe(`${baseUrl}/#pair=${code}`);
+      expect(qrPayload).toBe(`${baseUrl}/#pair=${code}&mode=relay`);
       expect(qrPayload).not.toContain('?pair=');
       expect(await qr.locator('svg rect').count()).toBeGreaterThan(100);
       await expect(a.page.locator('.short-code-display strong')).toHaveText(code);
@@ -480,7 +518,7 @@ test.describe('Phase 1 browser acceptance: QR pairing, TTL UI, disconnect grace,
 
       // B opens the QR URL directly; after registration the page auto-submits
       // the fragment code, connects, and removes the fragment via replaceState.
-      b = await openClient(browser, baseUrl, 'QR-B', UA_B, { urlSuffix: `#pair=${code}` });
+      b = await openClient(browser, baseUrl, 'QR-B', UA_B, { urlSuffix: `#pair=${code}&mode=relay` });
       await waitConnectedUi(a, b, 15000);
       await waitForNoHash(b.page);
       expect(b.page.url()).not.toContain('#pair=');
@@ -515,14 +553,14 @@ test.describe('Phase 1 browser acceptance: QR pairing, TTL UI, disconnect grace,
       observedCodes.push(secondCode);
       expect(secondCode).not.toBe(code);
       expect(await a.page.locator('.short-code-display .qr-code').getAttribute('data-qr-payload')).toBe(
-        `${baseUrl}/#pair=${secondCode}`
+        `${baseUrl}/#pair=${secondCode}&mode=relay`
       );
       await enterCode(b.page, secondCode);
       await waitConnectedUi(a, b, 10000);
 
       // Used code via QR URL: clear error + fragment removed + pairing panel available.
       const usedPage = await openClient(browser, baseUrl, 'QR-USED', UA_C, {
-        urlSuffix: `#pair=${secondCode}`,
+        urlSuffix: `#pair=${secondCode}&mode=relay`,
       });
       await usedPage.page.waitForFunction(
         () => {
@@ -538,7 +576,7 @@ test.describe('Phase 1 browser acceptance: QR pairing, TTL UI, disconnect grace,
 
       // Invalid code via QR URL.
       const invalidPage = await openClient(browser, baseUrl, 'QR-INVALID-1', UA_C, {
-        urlSuffix: '#pair=AAAAAA-AA',
+        urlSuffix: '#pair=AAAAAA-AA&mode=relay',
       });
       await invalidPage.page.waitForFunction(
         () => {
@@ -553,7 +591,7 @@ test.describe('Phase 1 browser acceptance: QR pairing, TTL UI, disconnect grace,
 
       // Second failure for the same unknown code, then max attempts on the third.
       const invalidPage2 = await openClient(browser, baseUrl, 'QR-INVALID-2', UA_C, {
-        urlSuffix: '#pair=AAAAAA-AA',
+        urlSuffix: '#pair=AAAAAA-AA&mode=relay',
       });
       await invalidPage2.page.waitForFunction(
         () => {
@@ -565,7 +603,7 @@ test.describe('Phase 1 browser acceptance: QR pairing, TTL UI, disconnect grace,
       );
       await invalidPage2.context.close();
       const maxAttemptsPage = await openClient(browser, baseUrl, 'QR-MAX', UA_C, {
-        urlSuffix: '#pair=AAAAAA-AA',
+        urlSuffix: '#pair=AAAAAA-AA&mode=relay',
       });
       await maxAttemptsPage.page.waitForFunction(
         () => {
@@ -604,12 +642,12 @@ test.describe('Phase 1 browser acceptance: QR pairing, TTL UI, disconnect grace,
       const code = await generateCode(a.page);
       observedCodes.push(code);
       expect(await a.page.locator('.short-code-display .qr-code').getAttribute('data-qr-payload')).toBe(
-        `${baseUrl}/#pair=${code}`
+        `${baseUrl}/#pair=${code}&mode=relay`
       );
       await sleep(3300);
       await expect(a.page.locator('.short-code-display .expires')).toContainText('Expired');
       await expect(a.page.locator('.short-code-display .generate-btn')).toBeVisible();
-      b = await openClient(browser, baseUrl, 'EXP-B', UA_B, { urlSuffix: `#pair=${code}` });
+      b = await openClient(browser, baseUrl, 'EXP-B', UA_B, { urlSuffix: `#pair=${code}&mode=relay` });
       await b.page.waitForFunction(
         () => {
           const error = document.querySelector('.error-message')?.textContent || '';
@@ -635,7 +673,7 @@ test.describe('Phase 1 browser acceptance: QR pairing, TTL UI, disconnect grace,
       observedCodes.push(fresh);
       expect(fresh).not.toBe(code);
       expect(await a.page.locator('.short-code-display .qr-code').getAttribute('data-qr-payload')).toBe(
-        `${baseUrl}/#pair=${fresh}`
+        `${baseUrl}/#pair=${fresh}&mode=relay`
       );
       await enterCode(b.page, fresh);
       await waitConnectedUi(a, b, 10000);
@@ -883,6 +921,208 @@ test.describe('Phase 1 browser acceptance: QR pairing, TTL UI, disconnect grace,
       await expect(b.page.locator('.shared-textarea')).toHaveAttribute('aria-disabled', 'true');
     } finally {
       await Promise.all([a.context.close(), b.context.close()]);
+    }
+  });
+
+  test('P2P QR first scan switches mode/endpoint and connects; repeated wrong-mode scans do not burn the code', async () => {
+    const baseUrl = `http://127.0.0.1:${qrBackend.port}`;
+    const a = await openClient(browser, baseUrl, 'P2P-QR-A', UA_A);
+    let d: Client | null = null;
+    const wrongPages: Client[] = [];
+    try {
+      await Promise.all([waitRegistered(a.page, 'register-ack'), waitRegistered(a.page, 'registered')]);
+      await switchToP2P(a.page);
+      const code = await generateCode(a.page);
+      observedCodes.push(code);
+      const qr = a.page.locator('.short-code-display .qr-code');
+      await expect(qr).toBeVisible();
+      expect(await qr.getAttribute('data-qr-payload')).toBe(`${baseUrl}/#pair=${code}&mode=p2p`);
+      await expect(a.page.locator('.short-code-section')).toHaveAttribute('data-pairing-mode', 'p2p');
+
+      // Wrong-mode scans (explicit mode=relay) submit to /ws, get invalid, and
+      // must not burn the valid P2P code. Repeat to the per-code cap (3).
+      for (let index = 0; index < 3; index += 1) {
+        const wrong = await openClient(browser, baseUrl, `P2P-QR-WRONG-${index}`, UA_C, {
+          urlSuffix: `#pair=${code}&mode=relay`,
+        });
+        wrongPages.push(wrong);
+        await wrong.page.waitForFunction(
+          () => {
+            const error = document.querySelector('.error-message')?.textContent || '';
+            return /invalid or was revoked/i.test(error);
+          },
+          undefined,
+          { timeout: 8000 }
+        );
+        expect(await wrong.page.locator('.app').getAttribute('data-mode')).toBe('relay');
+        await waitForNoHash(wrong.page);
+        await wrong.context.close();
+      }
+
+      // Correct-mode scan switches the default Relay page to P2P before
+      // auto-submitting on /signal, then connects over WebRTC.
+      d = await openClient(browser, baseUrl, 'P2P-QR-D', UA_B, {
+        urlSuffix: `#pair=${code}&mode=p2p`,
+      });
+      await waitConnectedUi(a, d, 15000);
+      expect(await d.page.locator('.app').getAttribute('data-mode')).toBe('p2p');
+      await waitForNoHash(d.page);
+      await Promise.all([waitForOpenChannels(a.page, 15000), waitForOpenChannels(d.page, 15000)]);
+      await a.page.locator('.shared-textarea').fill('p2p-qr-first-scan');
+      expect(await waitForSharedText(d.page, 'p2p-qr-first-scan')).toBe(true);
+      expect(a.pageErrors).toEqual([]);
+      expect(d.pageErrors).toEqual([]);
+    } finally {
+      await Promise.all([
+        a.context.close(),
+        d?.context.close(),
+        ...wrongPages.map((client) => client.context.close().catch(() => undefined)),
+      ]);
+    }
+  });
+
+  test('P2P transport disconnected/failed keeps session and resume token (waiting UI); reconnect resumes over grace; explicit unpair still clears', async () => {
+    const baseUrl = `http://127.0.0.1:${transportBackend.port}`;
+    const a = await openClient(browser, baseUrl, 'TRANS-A', UA_A);
+    let b: Client | null = null;
+    let a2: Client | null = null;
+    let b2: Client | null = null;
+    try {
+      await Promise.all([waitRegistered(a.page, 'register-ack'), waitRegistered(a.page, 'registered')]);
+      b = await openClient(browser, baseUrl, 'TRANS-B', UA_B);
+      await Promise.all([waitRegistered(b.page, 'register-ack'), waitRegistered(b.page, 'registered')]);
+      await Promise.all([switchToP2P(a.page), switchToP2P(b.page)]);
+      const code = await generateCode(a.page);
+      observedCodes.push(code);
+      await enterCode(b.page, code);
+      await waitConnectedUi(a, b, 15000);
+      await Promise.all([waitForOpenChannels(a.page, 15000), waitForOpenChannels(b.page, 15000)]);
+      const tokenA = await readStoredToken(a.page, 'fastshare-p2p-resume-token');
+      const tokenB = await readStoredToken(b.page, 'fastshare-p2p-resume-token');
+      expect(tokenA).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect(tokenB).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      observedTokens.push(tokenA!, tokenB!);
+
+      // Simulate WebRTC transport 'disconnected' on A. This must NOT send
+      // explicit peer-disconnect or clear tokens/session; both sides show waiting.
+      await forcePeerConnectionState(a.page, 'disconnected');
+      await Promise.all([
+        a.page.waitForSelector('.session-waiting', { timeout: 8000 }),
+        b.page.waitForSelector('.session-waiting', { timeout: 8000 }),
+      ]);
+      await expect(a.page.locator('.connected-device')).toHaveCount(0);
+      await expect(b.page.locator('.connected-device')).toHaveCount(0);
+      expect(await readStoredToken(a.page, 'fastshare-p2p-resume-token')).toBe(tokenA);
+      expect(await readStoredToken(b.page, 'fastshare-p2p-resume-token')).toBe(tokenB);
+
+      // Reload A (transient WS close): server resumes within the waiting
+      // session, clears transport-waiting, and renegotiates WebRTC.
+      await a.page.reload();
+      await a.page.waitForSelector('h1', { timeout: 10000 });
+      await switchToP2P(a.page);
+      await waitConnectedUi(a, b, 20000);
+      await Promise.all([waitForOpenChannels(a.page, 20000), waitForOpenChannels(b.page, 20000)]);
+      const tokenA2 = await readStoredToken(a.page, 'fastshare-p2p-resume-token');
+      expect(tokenA2).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect(tokenA2).not.toBe(tokenA);
+      expect(await readStoredToken(b.page, 'fastshare-p2p-resume-token')).toBe(tokenB);
+      observedTokens.push(tokenA2!);
+      await a.page.locator('.shared-textarea').fill('p2p-after-disconnected');
+      expect(await waitForSharedText(b.page, 'p2p-after-disconnected')).toBe(true);
+
+      // Simulate WebRTC transport 'failed' on B; still waiting, tokens retained.
+      await forcePeerConnectionState(b.page, 'failed');
+      await Promise.all([
+        a.page.waitForSelector('.session-waiting', { timeout: 8000 }),
+        b.page.waitForSelector('.session-waiting', { timeout: 8000 }),
+      ]);
+      expect(await readStoredToken(a.page, 'fastshare-p2p-resume-token')).toBe(tokenA2);
+      expect(await readStoredToken(b.page, 'fastshare-p2p-resume-token')).toBe(tokenB);
+
+      // Both WebSockets disconnect -> T3 grace starts; both resume with tokens
+      // inside grace and WebRTC re-establishes.
+      await Promise.all([a.context.close(), b.context.close()]);
+      await sleep(200);
+      [a2, b2] = await Promise.all([
+        openClient(browser, baseUrl, 'TRANS-A2', UA_A, { p2pToken: tokenA2! }),
+        openClient(browser, baseUrl, 'TRANS-B2', UA_B, { p2pToken: tokenB! }),
+      ]);
+      await Promise.all([switchToP2P(a2.page), switchToP2P(b2.page)]);
+      await waitConnectedUi(a2, b2, 20000);
+      await Promise.all([waitForOpenChannels(a2.page, 20000), waitForOpenChannels(b2.page, 20000)]);
+      const tokenA3 = await readStoredToken(a2.page, 'fastshare-p2p-resume-token');
+      const tokenB3 = await readStoredToken(b2.page, 'fastshare-p2p-resume-token');
+      expect(tokenA3).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect(tokenB3).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect(tokenA3).not.toBe(tokenA2);
+      expect(tokenB3).not.toBe(tokenB);
+      observedTokens.push(tokenA3!, tokenB3!);
+      await a2.page.locator('.shared-textarea').fill('p2p-after-failed-grace-resume');
+      expect(await waitForSharedText(b2.page, 'p2p-after-failed-grace-resume')).toBe(true);
+
+      // Explicit Disconnect still revokes immediately and clears tokens.
+      await a2.page.locator('.connected-device .disconnect-btn').click();
+      await Promise.all([
+        a2.page.waitForSelector('.connected-device', { state: 'detached', timeout: 8000 }),
+        b2.page.waitForSelector('.connected-device', { state: 'detached', timeout: 8000 }),
+      ]);
+      await expect(a2.page.locator('.session-waiting')).toHaveCount(0);
+      await expect(b2.page.locator('.session-waiting')).toHaveCount(0);
+      expect(await readStoredToken(a2.page, 'fastshare-p2p-resume-token')).toBeNull();
+      expect(await readStoredToken(b2.page, 'fastshare-p2p-resume-token')).toBeNull();
+      await expectTokenRejected(transportBackend.port, '/signal', tokenA3!, ['RESUME_TOKEN_INVALID']);
+      await expectTokenRejected(transportBackend.port, '/signal', tokenB3!, ['RESUME_TOKEN_INVALID']);
+      expect(a2.pageErrors).toEqual([]);
+      expect(b2.pageErrors).toEqual([]);
+    } finally {
+      await Promise.all([
+        a.context.close().catch(() => undefined),
+        b?.context.close().catch(() => undefined),
+        a2?.context.close().catch(() => undefined),
+        b2?.context.close().catch(() => undefined),
+      ]);
+    }
+  });
+
+  test('client retries RESUME_ALREADY_ATTACHED on network-blip reconnect without clearing the token', async () => {
+    const baseUrl = `http://127.0.0.1:${qrBackend.port}`;
+    const a = await openClient(browser, baseUrl, 'RETRY-A', UA_A);
+    const b = await openClient(browser, baseUrl, 'RETRY-B', UA_B);
+    let a2: Client | null = null;
+    try {
+      await Promise.all([waitRegistered(a.page, 'registered'), waitRegistered(b.page, 'registered')]);
+      const code = await generateCode(a.page);
+      observedCodes.push(code);
+      await enterCode(b.page, code);
+      await waitConnectedUi(a, b, 10000);
+      const tokenA = await readStoredToken(a.page, 'fastshare-relay-resume-token');
+      expect(tokenA).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      observedTokens.push(tokenA!);
+
+      // Open a second connection presenting A's still-attached token while A
+      // is still connected: server returns RESUME_ALREADY_ATTACHED; the client
+      // keeps the token and retries instead of clearing the session.
+      a2 = await openClient(browser, baseUrl, 'RETRY-A2', UA_A, { relayToken: tokenA! });
+      await sleep(1200);
+      expect(await readStoredToken(a2.page, 'fastshare-relay-resume-token')).toBe(tokenA);
+      await expect(a2.page.locator('.connected-device')).toHaveCount(0);
+
+      // Original A disconnects; A2's retry reattaches and rotates the token.
+      await a.context.close();
+      await waitConnectedUi(a2, b, 15000);
+      const tokenA2 = await readStoredToken(a2.page, 'fastshare-relay-resume-token');
+      expect(tokenA2).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect(tokenA2).not.toBe(tokenA);
+      observedTokens.push(tokenA2!);
+      await expectTokenRejected(qrBackend.port, '/ws', tokenA!, ['RESUME_TOKEN_INVALID']);
+      await a2.page.locator('.shared-textarea').fill('retry-already-attached-text');
+      expect(await waitForSharedText(b.page, 'retry-already-attached-text')).toBe(true);
+    } finally {
+      await Promise.all([
+        a.context.close().catch(() => undefined),
+        b.context.close().catch(() => undefined),
+        a2?.context.close().catch(() => undefined),
+      ]);
     }
   });
 

@@ -233,6 +233,18 @@ class SignalClient {
     });
   }
 
+  sendTransportLost(sessionId: string, to: string, reason = 'transport-disconnected') {
+    this.send({
+      type: 'transport-lost',
+      payload: {
+        sessionId,
+        from: this.deviceId,
+        to,
+        reason,
+      },
+    });
+  }
+
   sendIceCandidate(sessionId: string, to: string, candidate: RTCIceCandidateInit) {
     this.send({
       type: 'ice-candidate',
