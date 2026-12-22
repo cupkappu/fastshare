@@ -1,6 +1,6 @@
 # Signaling and Relay Server API Contract
 
-**Version**: 2.0 (public-mode pairing + session authorization)
+**Version**: 2.4 (public-mode pairing + session authorization + TTL/grace/resume tokens + QR mode-aware fragment pairing + transient P2P transport waiting)
 **Protocol**: WebSocket
 **Endpoints**: `/signal` (P2P pairing/signaling), `/` or `/ws` (Relay)
 
@@ -32,12 +32,67 @@
 - The server ignores socket IP addresses, `X-Forwarded-*` headers, and
   client-supplied routing fields. Forwarded `from`/`to`/`sessionId` are written
   from server-known state. Mismatched payload fields are rejected, not trusted.
-- `peer-disconnect`, socket close, and failed/replaced frontend transport clear
-  both sides' session bindings, active/pending codes, and in-flight relay
-  transfers. Clients close old RTC connections/data channels and discard partial
-  transfers, transitioning in-progress incoming/outgoing items to visible
-  `Error` states (`Connection closed` P2P, `Session closed` Relay). Reconnecting
-  requires a new one-time code.
+- **TTL semantics**:
+  - **T1** `PAIRING_CODE_TTL_SECONDS` (default 120 s, clamped 1–300 s) governs
+    only unpaired one-time codes/QR. It never expires an established session.
+  - **T2** Active paired sessions have **no TTL**. They are never expired or
+    disconnected by time; only explicit Disconnect/Unpair (`peer-disconnect`),
+    socket close/network loss, server stop, or explicit revocation ends them.
+  - **T3** `DISCONNECT_GRACE_SECONDS` (default 300 s, clamped 0–3600 s; `0`
+    disables grace) starts **only after BOTH peers are disconnected** (the last
+    peer disconnect). While one peer remains connected after the other drops,
+    the session stays alive in a waiting state with no grace deadline and the
+    remaining peer is notified (`peer-disconnect` with `sessionRetained: true`).
+    If the remaining peer's socket closes, both are disconnected and grace
+    starts; if the remaining peer explicitly Disconnects/Unpairs, the session is
+    revoked immediately with no grace. During waiting/grace no message
+    forwarding occurs and old-session messages are rejected (`NOT_PAIRED`).
+    Grace expiry cleans the session, its transfers, and its resume tokens.
+  - **T4** `RELAY_TRANSFER_IDLE_TTL_SECONDS` (default 300 s, clamped 1–3600 s)
+    only prunes idle in-progress relay transfers by last meta/chunk activity. It
+    never deletes a session.
+- **Resume tokens**: short-code/QR (and trusted-LAN) paired sessions issue each
+  peer a server-generated, high-entropy one-time resume token (32 random bytes,
+  base64url, 43 chars). The server stores only SHA-256 hashes in a token index
+  and never logs plaintext tokens. Within T3 grace (or while the session is
+  retained waiting for an offline peer), a disconnected peer may reconnect and
+  send `resume-session` with its token to reattach without a new code. On
+  success the token is consumed and rotated (one-time); the old token hash is
+  removed. Replayed/invalid tokens are rejected (`RESUME_TOKEN_INVALID`), and
+  grace-expired sessions return `RESUME_EXPIRED` or `RESUME_TOKEN_INVALID`
+  after cleanup. Explicit unpair/expiry/old sessions invalidate tokens. Clients
+  keep tokens in memory and `sessionStorage` only (never URLs/logs/analytics);
+  clients without a token simply cannot resume and fall back to a new code/QR.
+- **QR pairing**: the generator shows a locally generated QR (bundled
+  `qrcode-generator`; no external QR service/network call) whose payload is
+  `<current origin>/#pair=<CODE>&mode=p2p|relay` using a URL fragment (never a
+  query string), with manual code entry/copy/expiry/revoke retained. The mode
+  identifies the endpoint that issued the code. A scanning device opens that
+  URL with its system camera; the page clears/unpairs any existing Relay/P2P
+  session tokens in that tab (preventing two live sessions after a same-tab
+  full reload with a QR URL), parses code and mode, switches to the matching
+  Relay/P2P UI and endpoint, waits for that endpoint's WebSocket registration,
+  then auto-submits `verify-short-code` on the matching endpoint and removes the
+  fragment via `history.replaceState` after the attempt. Legacy
+  QR links without `mode` fall back to the current UI mode; manual code entry
+  always uses the current mode. Same one-time/TTL/attempt rules and error codes
+  as manual codes; no in-app camera scanner. Short codes are never logged.
+- Explicit `peer-disconnect` (UI Disconnect/Unpair or protocol) revokes both
+  sides' session bindings, active/pending codes, resume tokens, and in-flight
+  relay transfers immediately with no grace. Socket close is a transient
+  disconnect: the server detaches that peer, notifies the remaining peer
+  (`sessionRetained: true`), and starts grace only after the last peer is
+  disconnected. P2P WebRTC transport `disconnected`/`failed`/`closed` is also
+  transient: the client sends `transport-lost`, clears only RTC/channels/UI
+  (waiting), keeps session/tokens, and the server marks the session
+  transport-waiting and notifies the peer; it is not an explicit unpair.
+  Clients close old RTC connections/data channels and discard partial transfers
+  on either path, transitioning in-progress incoming/outgoing items to visible
+  `Error` states (`Connection closed` P2P, `Session closed` Relay).
+  Old/consumed/expired codes and old-session messages remain rejected.
+- Known limitation: outer-proxy auth logout does not re-check or close an
+  already-established WebSocket; the connection remains until Disconnect,
+  socket close, server stop, or explicit revocation (no mid-session TTL).
 - `TRUSTED_LAN_DISCOVERY=true` requires `PUBLIC_MODE=false`; any
   `PUBLIC_MODE=true` (or unset, default true) combined with
   `TRUSTED_LAN_DISCOVERY=true` is a fail-closed startup configuration error.
@@ -61,10 +116,14 @@ Immediately after either WebSocket opens, the server sends:
       "codeTtlMs": 120000,
       "maxAttempts": 5,
       "verifyWindowMs": 60000
-    }
+    },
+    "disconnectGraceMs": 300000
   }
 }
 ```
+
+`disconnectGraceMs` reflects `DISCONNECT_GRACE_SECONDS * 1000` (0 when grace is
+disabled).
 
 No connection/device ID or peer metadata is included. Server-issued own
 `deviceId` is returned only in the registration ack.
@@ -95,6 +154,7 @@ Ack `register-ack` on `/signal`, `registered` on relay:
     "publicMode": true,
     "discoveryEnabled": false,
     "pairing": { "codeTtlMs": 120000, "maxAttempts": 5 },
+    "disconnectGraceMs": 300000,
     "timestamp": 0
   }
 }
@@ -110,7 +170,10 @@ identity or session.
 
 Payload `{}` (server config controls TTL/attempts; client cannot extend TTL).
 Requires registration and no active session; replaces/revokes any earlier pending
-code for the connection.
+code for the connection. If the connection is in a retained waiting session
+(peer offline), generating a new code explicitly abandons that session (its
+resume tokens are revoked immediately); if both peers are attached it returns
+`ALREADY_PAIRED`.
 
 Response:
 
@@ -132,17 +195,24 @@ Response:
 { "type": "verify-short-code", "payload": { "shortCode": "XXXXXX-YY" } }
 ```
 
-Checks/accounting (synchronously, before any claim): registered, unpaired,
-per-connection window not exceeded, checksum/format, per-submitted-code failure
+Checks/accounting (synchronously, before any claim): registered, unpaired (or
+attached to a retained waiting session where the peer is offline — a successful
+verification then abandons that waiting session and revokes its tokens; failed
+verification preserves the waiting session and its resume tokens), per-connection
+window not exceeded, checksum/format, per-submitted-code failure
 count below cap, replay tombstone, code exists for same endpoint, not expired,
 not self, owner socket still registered/open/unpaired. Wrong/unknown, expired,
 already-used, self-pair, and owner-unavailable verifies increment the
 per-submitted-code failure counter keyed by the normalized submitted code hash;
 reaching the cap removes any active code entry and burns that submitted hash
-(subsequent attempts get `MAX_ATTEMPTS_REACHED` until expiry/window). On success
-the code is consumed atomically, any other pending codes of both connections are
-revoked, a session is created, and both connections receive results
-(`peer.deviceId` is the peer's server-issued opaque ID):
+(subsequent attempts get `MAX_ATTEMPTS_REACHED` until expiry/window). A valid
+code presented on the wrong endpoint (active or used) is rejected as
+`SHORT_CODE_INVALID` **without** counting a per-code failure or burning the code
+(only the per-connection verify window applies), so wrong-mode scans cannot
+DoS/burn a valid code. On success the code is consumed atomically, any other
+pending codes of both connections are revoked, a session is created, and both
+connections receive results (`peer.deviceId` is the peer's server-issued opaque
+ID):
 
 - Owner/generator receives:
 
@@ -153,7 +223,8 @@ revoked, a session is created, and both connections receive results
     "sessionId": "random-server-session-id",
     "role": "generator",
     "reason": "short-code",
-    "peer": { "deviceId": "owner-peer-server-id", "displayName": "Peer" }
+    "peer": { "deviceId": "owner-peer-server-id", "displayName": "Peer" },
+    "resumeToken": "server-issued-one-time-resume-token"
   }
 }
 ```
@@ -167,10 +238,15 @@ revoked, a session is created, and both connections receive results
     "sessionId": "random-server-session-id",
     "role": "verifier",
     "reason": "short-code",
-    "peer": { "deviceId": "verifier-peer-server-id", "displayName": "Peer" }
+    "peer": { "deviceId": "verifier-peer-server-id", "displayName": "Peer" },
+    "resumeToken": "server-issued-one-time-resume-token"
   }
 }
 ```
+
+Each side receives only its own resume token (never the peer's). Tokens are
+43-character base64url values (32 random bytes); only their SHA-256 hashes are
+stored server-side.
 
 Concurrent/replayed attempts receive `SHORT_CODE_USED` (or `SHORT_CODE_INVALID`
 after tombstone expiry); expired codes receive `SHORT_CODE_EXPIRED` (counted as
@@ -183,6 +259,72 @@ Payload `{}` revokes the connection's active pending code (optionally
 `{ "shortCode": "..." }` if owned by the same connection). Response
 `short-code-revoked` payload `{ "revoked": true }`; no code echoed/logged.
 
+### `resume-session`
+
+```json
+{ "type": "resume-session", "payload": { "resumeToken": "server-issued-one-time-resume-token" } }
+```
+
+Requires registration and no active session on the new connection. The token
+must be a valid 43-character base64url token hash currently bound to a session
+on the same endpoint whose member slot is detached (either both peers
+disconnected inside T3 grace, or one peer offline while the other remains
+connected). On success:
+
+- the presented token hash is consumed and rotated to a new token (one-time);
+- grace is cancelled (a peer is attached again);
+- the new connection takes over the detached member's server-issued opaque
+  `deviceId` and display name (restoring the original server-issued identity);
+- the resuming connection receives:
+
+```json
+{
+  "type": "pair-resumed",
+  "payload": {
+    "sessionId": "random-server-session-id",
+    "role": "generator",
+    "reason": "short-code",
+    "peer": { "deviceId": "owner-peer-server-id", "displayName": "Peer" },
+    "resumeToken": "rotated-server-issued-resume-token",
+    "deviceId": "restored-own-server-issued-id",
+    "peerConnected": true,
+    "disconnectGraceMs": 300000
+  }
+}
+```
+
+- if the other peer is attached, that peer receives:
+
+```json
+{
+  "type": "peer-resumed",
+  "payload": {
+    "sessionId": "random-server-session-id",
+    "role": "verifier",
+    "peer": { "deviceId": "owner-peer-server-id", "displayName": "Peer" }
+  }
+}
+```
+
+- if the other peer is offline, `peerConnected` is `false` and the resuming
+  peer waits for `peer-resumed` (no grace timer runs while one peer is
+  attached).
+
+Rejections: unregistered → `NOT_REGISTERED`; already paired → `ALREADY_PAIRED`;
+malformed/unknown/replayed/wrong-endpoint/cleaned token → `RESUME_TOKEN_INVALID`;
+grace elapsed while the session still exists → `RESUME_EXPIRED` (the session is
+cleaned); a currently valid token whose member slot is already attached →
+`RESUME_ALREADY_ATTACHED` (rejected without consuming the token). Rejection
+payloads never include session IDs or peer metadata. On successful resume the
+server clears any transport-waiting flag and returns `pair-resumed` /
+`peer-resumed` so the peers can renegotiate P2P RTC (offerer role re-offers).
+Known limitation: `transport-lost` while both WebSockets stay attached does not
+auto-renegotiate RTC; clients show waiting until a WebSocket reconnect/reload
+(resume) or explicit `peer-disconnect` occurs. Clients receiving
+`RESUME_ALREADY_ATTACHED` keep the token and retry up to 10 times at 500 ms
+intervals (the old connection may still be closing during a network blip); if
+retries are exhausted the error is surfaced without consuming the token.
+
 ### `lan-connect` (explicit trusted LAN only)
 
 Payload `{ "to": "discovered-device-id" }`. Rejected with
@@ -192,12 +334,40 @@ creates a session (`reason: "trusted-lan"`) and sends `pair-established` to both
 (`role: "initiator"` / `"responder"`) with the same `sessionId` and peer info.
 Busy/invalid target returns `PAIRING_UNAVAILABLE`.
 
+### `transport-lost`
+
+P2P-only (`/signal`) transient transport notification. Payload:
+`{ sessionId, from?, to?, reason? }` with the same session/membership checks as
+P2P signaling (`NOT_REGISTERED`, `NOT_PAIRED`, `FORBIDDEN_SESSION`,
+`FORBIDDEN_SOURCE`, `FORBIDDEN_TARGET`; wrong endpoint gets `INVALID_FORMAT`).
+It does **not** revoke the session or resume tokens and does not start T3 grace
+(grace still starts only after both WebSocket peers disconnect). It marks the
+session transport-waiting (session messages are rejected with `NOT_PAIRED`
+while waiting) and notifies the attached peer with `peer-disconnect` payload
+`{ sessionId, from, to, reason, sessionRetained: true, peerConnected: false,
+graceUntil: null }`. A later `resume-session` (or explicit `peer-disconnect`)
+clears/ends the state. Known limitation: while both WebSockets remain attached,
+transport-waiting does not auto-renegotiate RTC; recovery requires a WebSocket
+reconnect/reload (resume) or explicit Disconnect/Unpair.
+
 ### `peer-disconnect`
 
-Requires active paired session; payload must include matching `sessionId` (and
-if present, matching `from`/`to`). Server forwards `peer-disconnect` to the peer
-with authoritative `{ sessionId, from, to, reason }`, then clears both sides'
-sessions, active codes, and relay transfer maps.
+Explicit Disconnect/Unpair. Requires an attached session membership (including a
+retained waiting session where the peer is already offline); payload must
+include matching `sessionId` (and if present, matching `from`/`to`, where `to`
+is the paired peer's device ID even if offline). Server forwards
+`peer-disconnect` to the peer when it is connected with authoritative
+`{ sessionId, from, to, reason, sessionRetained: false, peerConnected: false }`,
+then immediately revokes the session: clears both sides' bindings, active
+codes, relay transfer maps, and resume tokens. No grace applies.
+
+Transient socket close (not this message) instead detaches only the closed
+peer. If the other peer is still connected, the server sends it
+`peer-disconnect` with `{ sessionId, from, to, reason: "peer-disconnected",
+sessionRetained: true, peerConnected: false, graceUntil: null }` and keeps the
+session waiting with no grace timer. If both are now disconnected, the server
+starts T3 grace (`DISCONNECT_GRACE_SECONDS`) or cleans up immediately when
+grace is 0.
 
 ### `heartbeat`
 
@@ -283,10 +453,14 @@ subsequent chunks/ends for old transfer IDs return `NOT_PAIRED` /
 
 - `hello`, `register-ack` / `registered`, `heartbeat-ack`.
 - `short-code-generated` (owner only), `short-code-revoked` (owner only).
-- `pair-established`, `short-code-verified` (pairing participants only).
+- `pair-established`, `short-code-verified` (pairing participants only, each
+  carrying its own `resumeToken`).
+- `pair-resumed` (resuming peer only), `peer-resumed` (paired peer only when a
+  peer reattaches).
 - `offer`, `answer`, `ice-candidate`, `offer-forwarded`, `answer-forwarded`,
   `ice-candidate-forwarded` (paired peer/sender only).
-- `peer-disconnect` (paired peer only, including when peer socket closes).
+- `peer-disconnect` (paired peer only, including when peer socket closes; see
+  `sessionRetained`/`peerConnected`/`graceUntil` fields above).
 - `text`, `file-meta`, `file-meta-sent`, `file-chunk`, `file-end`, `file-cancel`
   (paired participants only).
 - `device-list` / `client-list` with empty arrays in public mode; populated only
@@ -310,6 +484,9 @@ subsequent chunks/ends for old transfer IDs return `NOT_PAIRED` /
 | `MAX_ATTEMPTS_REACHED` | Per-connection window/rate limit or per-submitted-code failure cap hit |
 | `CANNOT_PAIR_SELF` | Owner attempted to verify own code (counted failure) |
 | `ALREADY_PAIRED` | Active session exists; disconnect first |
+| `RESUME_TOKEN_INVALID` | Malformed/unknown/replayed/wrong-endpoint/cleaned resume token |
+| `RESUME_EXPIRED` | Reconnect grace elapsed before resume; session is cleaned |
+| `RESUME_ALREADY_ATTACHED` | Valid token presented while its session slot is already attached (not consumed) |
 | `PAIRING_UNAVAILABLE` | Target unavailable/busy or session creation failed |
 | `DISCOVERY_DISABLED` | `lan-connect` rejected in public mode |
 | `TRANSFER_EXISTS` / `TOO_MANY_TRANSFERS` | Relay transfer map limits |
@@ -326,9 +503,14 @@ subsequent chunks/ends for old transfer IDs return `NOT_PAIRED` /
   `RELAY_TRANSFER_IDLE_TTL_SECONDS`, clamped 1–3600 s) measured from the last
   meta/chunk activity, not creation time; housekeeping interval configurable via
   `TRANSFER_PRUNE_INTERVAL_MS` (clamped 100–60000 ms).
-- Short codes are never logged or persisted in plaintext; server logs contain
-  only event labels and internal connection identifier (no IP, no proxy header,
-  no code, no peer metadata in public mode).
+- Short codes and resume tokens are never logged or persisted in plaintext;
+  server logs contain only event labels and internal connection identifier (no
+  IP, no proxy header, no code, no token, no peer metadata in public mode).
+  Resume tokens are stored server-side as SHA-256 hashes only and kept
+  client-side in memory/`sessionStorage` only (never URLs/logs/analytics).
+- `DISCONNECT_GRACE_SECONDS` defaults to 300 s (0–3600 s, 0 disables grace).
+  Grace cleanup removes the session, its transfers, and its resume tokens;
+  active sessions are never expired by T1/T4.
 - Server does not use IP addresses or proxy headers for auth/limiting. WS
   Origin headers are not validated; keep trusted-LAN discovery isolated and use
   outer access control (Caddy + Authelia covering all paths including `/signal`
@@ -342,3 +524,6 @@ subsequent chunks/ends for old transfer IDs return `NOT_PAIRED` /
 | 1.0 | Initial unauthenticated discovery/short-code contract (superseded) |
 | 2.0 | Public mode default, atomic one-time code pairing, server-bound sessions, full per-message authorization, explicit trusted-LAN opt-in, cleanup |
 | 2.1 | Server-issued registration IDs (client deviceId ignored, no probe/oracle, single registration), fail-closed PUBLIC_MODE/TRUSTED_LAN_DISCOVERY conflict, per-submitted-code failure caps/burn, last-activity relay pruning, partial-transfer disconnect UI cleanup |
+| 2.2 | Phase 1 TTL semantics (T1 code-only, T2 no active-session TTL, T3 both-disconnected reconnect grace, T4 transfer-idle-only), one-time rotating resume tokens, `resume-session`/`pair-resumed`/`peer-resumed`, waiting-state notifications, QR `#pair=` fragment pairing with local QR generation |
+| 2.3 | Mode-aware QR fragment `#pair=<CODE>&mode=p2p\|relay` with endpoint switch before auto-submit; wrong-endpoint code attempts do not count per-code failures/burn; waiting attached client can verify a new code; `transport-lost` transient P2P transport waiting (no revoke/token loss, T3 only after both WS disconnect); client retry for `RESUME_ALREADY_ATTACHED` |
+| 2.4 | QR flow clears existing mode session tokens before auto-resume/pairing (no two live sessions on same-tab reload); failed verification from waiting client preserves waiting session/tokens (abandon only on success or explicit unpair); clarified transport-waiting recovery limitation and resume renegotiation wording |

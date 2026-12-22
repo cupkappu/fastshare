@@ -56,6 +56,7 @@ export interface ServerHelloPayload {
   publicMode: boolean;
   discoveryEnabled: boolean;
   pairing: PairingConfig;
+  disconnectGraceMs?: number;
 }
 
 export interface PairedPeer {
@@ -68,4 +69,8 @@ export interface PairEstablishedPayload {
   role: string;
   reason: string;
   peer: PairedPeer;
+  resumeToken?: string;
+  deviceId?: string;
+  peerConnected?: boolean;
+  disconnectGraceMs?: number;
 }
