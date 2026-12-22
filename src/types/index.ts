@@ -4,6 +4,7 @@ export interface Client {
   browser?: string;
   os?: string;
   connectedAt: number;
+  status?: 'online' | 'offline' | 'busy';
 }
 
 export interface FileTransfer {
@@ -51,12 +52,20 @@ export interface PairingConfig {
   verifyWindowMs?: number;
 }
 
+
+export interface IdentityInfo {
+  mode: 'off' | 'header' | string;
+  authenticated: boolean;
+  account: string | null;
+}
 export interface ServerHelloPayload {
   protocol: number;
   publicMode: boolean;
   discoveryEnabled: boolean;
   pairing: PairingConfig;
   disconnectGraceMs?: number;
+  identity?: IdentityInfo;
+  accountDiscoveryEnabled?: boolean;
 }
 
 export interface PairedPeer {

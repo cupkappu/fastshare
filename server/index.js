@@ -9,9 +9,14 @@
  * - Every signaling and relay message is authorized against the paired session
  *   on both sides. Forged payload sources/targets are rejected.
  * - Discovery, device broadcasts, and device-list responses are disabled unless
- *   TRUSTED_LAN_DISCOVERY=true is explicitly configured by the operator.
+ *   TRUSTED_LAN_DISCOVERY=true is explicitly configured by the operator, or the
+ *   connection was authenticated via explicit IDENTITY_MODE=header trusted
+ *   proxy headers (same-account scoped lists only).
  * - No IP address or proxy header is used for identity, authorization, or
- *   rate limiting. Short codes are never logged or persisted.
+ *   rate limiting except the explicit opt-in IDENTITY_MODE=header path, which
+ *   requires a valid shared proxy token and sane Remote-User header at the
+ *   WebSocket handshake. All other proxy headers are ignored. Short codes are
+ *   never logged or persisted.
  */
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer } from 'http';
@@ -37,6 +42,16 @@ const DEVICE_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 const TRANSFER_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/i;
 const RESUME_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+const IDENTITY_MODES = new Set(['off', 'header']);
+const IDENTITY_HEADER_USER = 'remote-user';
+const IDENTITY_HEADER_TOKEN = 'x-fastshare-proxy-token';
+const ACCOUNT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$/;
+const MIN_PROXY_TOKEN_LENGTH = 32;
+const MAX_ACCOUNT_DEVICES_PER_ENDPOINT = 8;
+const MAX_ACCOUNT_SESSIONS_PER_ENDPOINT = 8;
+const ACCOUNT_DISCOVERY_WINDOW_MS = 1000;
+const ACCOUNT_DISCOVERY_MAX_REQUESTS = 10;
+const ACCOUNT_PRESENCE_BROADCAST_INTERVAL_MS = 200;
 
 const MIME_TYPES = {
   '.html': 'text/html',
@@ -89,6 +104,34 @@ export function loadConfig(env = process.env) {
   // (TRUSTED_LAN_DISCOVERY=true and PUBLIC_MODE=false).
   const discoveryEnabled = trustedLanRequested && publicModeRequested === false;
   const publicMode = !discoveryEnabled;
+  const rawIdentityMode = String(env.IDENTITY_MODE ?? '').trim().toLowerCase();
+  if (rawIdentityMode && !IDENTITY_MODES.has(rawIdentityMode)) {
+    throw new Error('Invalid IDENTITY_MODE: expected "header" or unset/off');
+  }
+  const identityMode = rawIdentityMode === 'header' ? 'header' : 'off';
+  if (identityMode === 'header' && trustedLanRequested) {
+    throw new Error(
+      'Conflicting configuration: IDENTITY_MODE=header cannot be combined with TRUSTED_LAN_DISCOVERY=true; authenticated connections use same-account discovery and anonymous connections stay fail-closed'
+    );
+  }
+  let proxyToken = null;
+  if (identityMode === 'header') {
+    const rawToken = env.PROXY_TOKEN;
+    if (typeof rawToken !== 'string' || rawToken.length === 0) {
+      throw new Error('IDENTITY_MODE=header requires PROXY_TOKEN to be set');
+    }
+    if (/[\s\u0000-\u001f\u007f]/.test(rawToken)) {
+      throw new Error(
+        'IDENTITY_MODE=header requires PROXY_TOKEN without whitespace or control characters'
+      );
+    }
+    if (rawToken.length < MIN_PROXY_TOKEN_LENGTH) {
+      throw new Error(
+        `IDENTITY_MODE=header requires PROXY_TOKEN of at least ${MIN_PROXY_TOKEN_LENGTH} characters`
+      );
+    }
+    proxyToken = rawToken;
+  }
   const pairingTtlSeconds = parseBoundedInt(env.PAIRING_CODE_TTL_SECONDS, 120, 1, 300);
   const maxAttempts = parseBoundedInt(env.PAIRING_CODE_MAX_ATTEMPTS, 5, 1, 10);
   const verifyWindowSeconds = parseBoundedInt(env.PAIRING_VERIFY_WINDOW_SECONDS, 60, 10, 600);
@@ -99,6 +142,8 @@ export function loadConfig(env = process.env) {
     publicMode,
     discoveryEnabled,
     publicModeRequested,
+    identityMode,
+    proxyToken,
     pairing: {
       codeTtlMs: pairingTtlSeconds * 1000,
       maxAttempts,
@@ -107,6 +152,23 @@ export function loadConfig(env = process.env) {
     relayTransferIdleTtlMs: transferIdleTtlSeconds * 1000,
     disconnectGraceMs: disconnectGraceSeconds * 1000,
     pruneIntervalMs,
+    accountLimits: {
+      maxDevicesPerEndpoint: parseBoundedInt(
+        env.ACCOUNT_MAX_DEVICES_PER_ENDPOINT,
+        MAX_ACCOUNT_DEVICES_PER_ENDPOINT,
+        1,
+        64
+      ),
+      maxSessionsPerEndpoint: parseBoundedInt(
+        env.ACCOUNT_MAX_SESSIONS_PER_ENDPOINT,
+        MAX_ACCOUNT_SESSIONS_PER_ENDPOINT,
+        1,
+        64
+      ),
+      discoveryWindowMs: ACCOUNT_DISCOVERY_WINDOW_MS,
+      discoveryMaxRequests: ACCOUNT_DISCOVERY_MAX_REQUESTS,
+      presenceBroadcastIntervalMs: ACCOUNT_PRESENCE_BROADCAST_INTERVAL_MS,
+    },
   };
 }
 
@@ -115,6 +177,39 @@ function sha256Hex(value) {
 }
 function generateServerDeviceId() {
   return `peer-${crypto.randomBytes(12).toString('hex')}`;
+}
+
+function timingSafeEqualSecret(provided, expected) {
+  if (
+    typeof provided !== 'string' ||
+    typeof expected !== 'string' ||
+    provided.length === 0 ||
+    expected.length === 0
+  ) {
+    return false;
+  }
+  const providedDigest = crypto.createHash('sha256').update(provided, 'utf8').digest();
+  const expectedDigest = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  return crypto.timingSafeEqual(providedDigest, expectedDigest);
+}
+
+function getSingleHeaderValue(request, headerNameLower) {
+  const rawHeaders = request?.rawHeaders;
+  if (!Array.isArray(rawHeaders)) {
+    return null;
+  }
+  let value = null;
+  let count = 0;
+  for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+    if (String(rawHeaders[i]).toLowerCase() === headerNameLower) {
+      count += 1;
+      if (count > 1) {
+        return null;
+      }
+      value = String(rawHeaders[i + 1]);
+    }
+  }
+  return count === 1 ? value : null;
 }
 
 function generateShortCodeValue() {
@@ -192,6 +287,25 @@ export class FileTransferServer {
     this.config = options.config || loadConfig();
     this.publicMode = this.config.publicMode;
     this.discoveryEnabled = this.config.discoveryEnabled;
+    this.identityMode = this.config.identityMode === 'header' ? 'header' : 'off';
+    this.proxyToken =
+      this.identityMode === 'header' && typeof this.config.proxyToken === 'string'
+        ? this.config.proxyToken
+        : null;
+    if (
+      this.identityMode === 'header' &&
+      (typeof this.proxyToken !== 'string' || this.proxyToken.length < MIN_PROXY_TOKEN_LENGTH)
+    ) {
+      throw new Error('IDENTITY_MODE=header requires a valid PROXY_TOKEN');
+    }
+    this.accountLimits = {
+      maxDevicesPerEndpoint: MAX_ACCOUNT_DEVICES_PER_ENDPOINT,
+      maxSessionsPerEndpoint: MAX_ACCOUNT_SESSIONS_PER_ENDPOINT,
+      discoveryWindowMs: ACCOUNT_DISCOVERY_WINDOW_MS,
+      discoveryMaxRequests: ACCOUNT_DISCOVERY_MAX_REQUESTS,
+      presenceBroadcastIntervalMs: ACCOUNT_PRESENCE_BROADCAST_INTERVAL_MS,
+      ...(this.config.accountLimits || {}),
+    };
     this.pairing = this.config.pairing;
     this.transferIdleTtlMs =
       this.config.relayTransferIdleTtlMs ?? DEFAULT_TRANSFER_IDLE_TTL_MS;
@@ -208,6 +322,8 @@ export class FileTransferServer {
     this.failedCodeAttempts = new Map();
     this.sessions = new Map();
     this.resumeTokens = new Map();
+    this.accountBroadcastTimers = new Map();
+    this.accountLastBroadcastAt = new Map();
 
     this.server.on('upgrade', (request, socket, head) => {
       let url;
@@ -235,7 +351,31 @@ export class FileTransferServer {
     }
   }
 
-  configPayload() {
+  identityPayload(conn) {
+    const authenticated = Boolean(conn?.account) && this.identityMode === 'header';
+    return {
+      mode: this.identityMode,
+      authenticated,
+      account: authenticated ? conn.account : null,
+    };
+  }
+
+  resolveRequestIdentity(request) {
+    if (this.identityMode !== 'header' || !this.proxyToken) {
+      return null;
+    }
+    const providedToken = getSingleHeaderValue(request, IDENTITY_HEADER_TOKEN);
+    if (!timingSafeEqualSecret(providedToken, this.proxyToken)) {
+      return null;
+    }
+    const remoteUser = getSingleHeaderValue(request, IDENTITY_HEADER_USER);
+    if (typeof remoteUser !== 'string' || !ACCOUNT_PATTERN.test(remoteUser)) {
+      return null;
+    }
+    return remoteUser;
+  }
+
+  configPayload(conn = null) {
     return {
       protocol: 2,
       publicMode: this.publicMode,
@@ -246,6 +386,7 @@ export class FileTransferServer {
         verifyWindowMs: this.pairing.verifyWindowMs,
       },
       disconnectGraceMs: this.disconnectGraceMs,
+      identity: this.identityPayload(conn),
     };
   }
 
@@ -312,17 +453,19 @@ export class FileTransferServer {
       return;
     }
     this._wsSetup = true;
-    this.wss.on('connection', (ws, _request, pathname) => {
+    this.wss.on('connection', (ws, request, pathname) => {
       const endpoint = pathname === '/signal' ? 'signal' : 'relay';
-      this.handleConnection(ws, endpoint);
+      const account = this.resolveRequestIdentity(request);
+      this.handleConnection(ws, endpoint, account);
     });
   }
 
-  handleConnection(ws, endpoint) {
+  handleConnection(ws, endpoint, account = null) {
     const conn = {
       id: crypto.randomBytes(8).toString('hex'),
       ws,
       endpoint,
+      account: this.identityMode === 'header' ? account : null,
       registered: false,
       deviceId: null,
       displayName: 'Unknown Device',
@@ -332,6 +475,7 @@ export class FileTransferServer {
       peer: null,
       activeCodeHash: null,
       verifyAttempts: [],
+      discoveryRequestTimes: [],
     };
     this.connections.set(conn.id, conn);
     if (endpoint === 'signal') {
@@ -339,9 +483,13 @@ export class FileTransferServer {
     } else {
       this.relayConnections.add(conn);
     }
-    logger.info('WebSocket connected', { endpoint, connection: conn.id });
+    logger.info('WebSocket connected', {
+      endpoint,
+      connection: conn.id,
+      authenticated: Boolean(conn.account),
+    });
 
-    this.send(ws, { type: 'hello', payload: this.configPayload() });
+    this.send(ws, { type: 'hello', payload: this.configPayload(conn) });
 
     ws.on('message', (data, isBinary) => {
       if (isBinary) {
@@ -405,6 +553,9 @@ export class FileTransferServer {
       case 'lan-connect':
         this.handleLanConnect(conn, payload);
         return;
+      case 'account-connect':
+        this.handleAccountConnect(conn, payload);
+        return;
       case 'peer-disconnect':
         this.handlePeerDisconnect(conn, payload);
         return;
@@ -459,6 +610,19 @@ export class FileTransferServer {
       this.sendError(conn, 'ALREADY_REGISTERED', 'Connection is already registered', 'register');
       return;
     }
+    if (
+      conn.account &&
+      this.countAccountDevices(conn.account, conn.endpoint) >=
+        this.accountLimits.maxDevicesPerEndpoint
+    ) {
+      this.sendError(
+        conn,
+        'ACCOUNT_LIMIT_REACHED',
+        'Too many online devices for this account',
+        'register'
+      );
+      return;
+    }
     const rawName =
       payload.displayName ??
       payload.name ??
@@ -486,6 +650,8 @@ export class FileTransferServer {
         deviceId: conn.deviceId,
         publicMode: this.publicMode,
         discoveryEnabled: this.discoveryEnabled,
+        identity: this.identityPayload(conn),
+        accountDiscoveryEnabled: Boolean(conn.account),
         pairing: {
           codeTtlMs: this.pairing.codeTtlMs,
           maxAttempts: this.pairing.maxAttempts,
@@ -499,10 +665,98 @@ export class FileTransferServer {
       connection: conn.id,
       publicMode: this.publicMode,
       discoveryEnabled: this.discoveryEnabled,
+      authenticated: Boolean(conn.account),
     });
     if (this.discoveryEnabled) {
       this.broadcastList(conn.endpoint);
     }
+    if (conn.account) {
+      this.scheduleAccountBroadcast(conn.endpoint, conn.account);
+    }
+  }
+
+  countAccountDevices(account, endpoint) {
+    const connections = endpoint === 'signal' ? this.signalConnections : this.relayConnections;
+    let count = 0;
+    for (const conn of connections) {
+      if (conn.account === account && conn.registered && conn.ws.readyState === WebSocket.OPEN) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  accountAtSessionCap(account, endpoint) {
+    let count = 0;
+    for (const session of this.sessions.values()) {
+      if (session.closed || session.endpoint !== endpoint) {
+        continue;
+      }
+      if (session.a?.account === account || session.b?.account === account) {
+        count += 1;
+      }
+    }
+    return count >= this.accountLimits.maxSessionsPerEndpoint;
+  }
+
+  buildAccountList(endpoint, excludeConn) {
+    const account = excludeConn?.account;
+    if (!account) {
+      return null;
+    }
+    if (endpoint === 'signal') {
+      const devices = [];
+      for (const candidate of this.signalConnections) {
+        if (
+          candidate !== excludeConn &&
+          candidate.account === account &&
+          candidate.registered &&
+          candidate.ws.readyState === WebSocket.OPEN
+        ) {
+          devices.push({
+            deviceId: candidate.deviceId,
+            displayName: candidate.displayName,
+            status: 'online',
+            lastSeenAt: candidate.connectedAt,
+          });
+        }
+      }
+      return {
+        type: 'device-list',
+        payload: {
+          devices,
+          discoveryEnabled: false,
+          publicMode: this.publicMode,
+          scope: 'account',
+          accountDiscoveryEnabled: true,
+        },
+      };
+    }
+    const clients = [];
+    for (const candidate of this.relayConnections) {
+      if (
+        candidate !== excludeConn &&
+        candidate.account === account &&
+        candidate.registered &&
+        candidate.ws.readyState === WebSocket.OPEN
+      ) {
+        clients.push({
+          clientId: candidate.deviceId,
+          name: candidate.displayName,
+          connectedAt: candidate.connectedAt,
+        });
+      }
+    }
+    return {
+      type: 'client-list',
+      payload: {
+        clients,
+        discoveryEnabled: false,
+        publicMode: this.publicMode,
+        scope: 'account',
+        accountDiscoveryEnabled: true,
+      },
+    };
   }
 
   buildList(endpoint, excludeConn) {
@@ -541,9 +795,30 @@ export class FileTransferServer {
     return { type: 'client-list', payload: { clients, discoveryEnabled: true, publicMode: false } };
   }
 
+  allowAccountDiscoveryRequest(conn, originalType) {
+    const now = Date.now();
+    const windowStart = now - this.accountLimits.discoveryWindowMs;
+    conn.discoveryRequestTimes = (conn.discoveryRequestTimes || []).filter(
+      (at) => at > windowStart
+    );
+    if (conn.discoveryRequestTimes.length >= this.accountLimits.discoveryMaxRequests) {
+      this.sendError(conn, 'RATE_LIMITED', 'Too many discovery requests', originalType);
+      return false;
+    }
+    conn.discoveryRequestTimes.push(now);
+    return true;
+  }
+
   handleDiscover(conn) {
     if (!conn.registered) {
       this.sendError(conn, 'NOT_REGISTERED', 'Register before discovering devices', 'discover');
+      return;
+    }
+    if (conn.account) {
+      if (!this.allowAccountDiscoveryRequest(conn, 'discover')) {
+        return;
+      }
+      this.send(conn.ws, this.buildAccountList('signal', conn));
       return;
     }
     if (!this.discoveryEnabled) {
@@ -561,6 +836,13 @@ export class FileTransferServer {
       this.sendError(conn, 'NOT_REGISTERED', 'Register before requesting clients', 'clients');
       return;
     }
+    if (conn.account) {
+      if (!this.allowAccountDiscoveryRequest(conn, 'clients')) {
+        return;
+      }
+      this.send(conn.ws, this.buildAccountList('relay', conn));
+      return;
+    }
     if (!this.discoveryEnabled) {
       this.send(conn.ws, {
         type: 'client-list',
@@ -571,13 +853,53 @@ export class FileTransferServer {
     this.send(conn.ws, this.buildList('relay', conn));
   }
 
+  scheduleAccountBroadcast(endpoint, account) {
+    if (!account) {
+      return;
+    }
+    const key = `${endpoint}:${account}`;
+    if (this.accountBroadcastTimers.has(key)) {
+      return;
+    }
+    const now = Date.now();
+    const last = this.accountLastBroadcastAt.get(key) ?? 0;
+    const delay = Math.max(0, this.accountLimits.presenceBroadcastIntervalMs - (now - last));
+    if (delay === 0) {
+      this.accountLastBroadcastAt.set(key, now);
+      this.broadcastAccountList(endpoint, account);
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.accountBroadcastTimers.delete(key);
+      this.accountLastBroadcastAt.set(key, Date.now());
+      this.broadcastAccountList(endpoint, account);
+    }, delay);
+    timer.unref?.();
+    this.accountBroadcastTimers.set(key, timer);
+  }
+
+  broadcastAccountList(endpoint, account) {
+    const connections = endpoint === 'signal' ? this.signalConnections : this.relayConnections;
+    for (const conn of connections) {
+      if (
+        conn.account === account &&
+        conn.registered &&
+        conn.ws.readyState === WebSocket.OPEN
+      ) {
+        this.send(conn.ws, this.buildAccountList(endpoint, conn));
+      }
+    }
+  }
+
   broadcastList(endpoint) {
     if (!this.discoveryEnabled) {
       return;
     }
     const connections = endpoint === 'signal' ? this.signalConnections : this.relayConnections;
     for (const conn of connections) {
-      if (conn.registered && conn.ws.readyState === WebSocket.OPEN) {
+      // Authenticated connections are always scoped to their own account; LAN
+      // discovery lists must never leak cross-account devices.
+      if (!conn.account && conn.registered && conn.ws.readyState === WebSocket.OPEN) {
         this.send(conn.ws, this.buildList(endpoint, conn));
       }
     }
@@ -956,6 +1278,74 @@ export class FileTransferServer {
     logger.info('Pairing established', {
       endpoint: session.endpoint,
       reason: 'trusted-lan',
+    });
+  }
+
+  handleAccountConnect(conn, payload) {
+    if (this.identityMode !== 'header' || !conn.account) {
+      this.sendError(
+        conn,
+        'IDENTITY_REQUIRED',
+        'Trusted account identity required',
+        'account-connect'
+      );
+      return;
+    }
+    if (!conn.registered) {
+      this.sendError(conn, 'NOT_REGISTERED', 'Register before connecting', 'account-connect');
+      return;
+    }
+    if (conn.session) {
+      this.sendError(conn, 'ALREADY_PAIRED', 'Already paired; disconnect first', 'account-connect');
+      return;
+    }
+    const to = payload.to;
+    if (typeof to !== 'string' || !DEVICE_ID_PATTERN.test(to)) {
+      this.sendError(conn, 'INVALID_FORMAT', 'Target device required', 'account-connect');
+      return;
+    }
+    const connections = conn.endpoint === 'signal' ? this.signalConnections : this.relayConnections;
+    let target = null;
+    for (const candidate of connections) {
+      if (candidate.deviceId === to && candidate.account === conn.account) {
+        target = candidate;
+        break;
+      }
+    }
+    if (
+      !target ||
+      target === conn ||
+      !target.registered ||
+      target.endpoint !== conn.endpoint ||
+      target.ws.readyState !== WebSocket.OPEN ||
+      target.session
+    ) {
+      this.sendError(conn, 'PAIRING_UNAVAILABLE', 'Unable to connect to target', 'account-connect');
+      return;
+    }
+    if (this.accountAtSessionCap(conn.account, conn.endpoint)) {
+      this.sendError(
+        conn,
+        'ACCOUNT_LIMIT_REACHED',
+        'Too many active sessions for this account',
+        'account-connect'
+      );
+      return;
+    }
+    const created = this.createSession(conn, target, 'account', conn.endpoint, {
+      a: 'initiator',
+      b: 'responder',
+    });
+    if (!created) {
+      this.sendError(conn, 'PAIRING_UNAVAILABLE', 'Unable to establish pairing', 'account-connect');
+      return;
+    }
+    const { session, tokens } = created;
+    this.sendPairEstablished(session, conn, 'initiator', tokens.a);
+    this.sendPairEstablished(session, target, 'responder', tokens.b);
+    logger.info('Pairing established', {
+      endpoint: session.endpoint,
+      reason: 'account',
     });
   }
 
@@ -1480,6 +1870,11 @@ export class FileTransferServer {
     ) {
       return null;
     }
+    for (const account of new Set([a.account, b.account].filter(Boolean))) {
+      if (this.accountAtSessionCap(account, endpoint)) {
+        return null;
+      }
+    }
     this.revokeActiveCodeFor(a);
     this.revokeActiveCodeFor(b);
     const id = crypto.randomBytes(24).toString('base64url');
@@ -1656,6 +2051,9 @@ export class FileTransferServer {
     if (this.discoveryEnabled) {
       this.broadcastList(session.endpoint);
     }
+    if (conn.account) {
+      this.scheduleAccountBroadcast(conn.endpoint, conn.account);
+    }
     logger.info('Pairing resumed', {
       endpoint: session.endpoint,
       peerConnected: otherAttached,
@@ -1803,6 +2201,9 @@ export class FileTransferServer {
     if (this.discoveryEnabled) {
       this.broadcastList(conn.endpoint);
     }
+    if (conn.account) {
+      this.scheduleAccountBroadcast(conn.endpoint, conn.account);
+    }
   }
 
   pruneExpired() {
@@ -1858,7 +2259,7 @@ export class FileTransferServer {
     this.setupWebSocket();
     this.server.listen(listenPort, HOST, () => {
       logger.info(
-        `Server started on http://${HOST}:${listenPort} (publicMode=${this.publicMode}, trustedLanDiscovery=${this.discoveryEnabled})`
+        `Server started on http://${HOST}:${listenPort} (publicMode=${this.publicMode}, trustedLanDiscovery=${this.discoveryEnabled}, identityMode=${this.identityMode})`
       );
     });
   }
@@ -1884,6 +2285,11 @@ export class FileTransferServer {
     this.failedCodeAttempts.clear();
     this.sessions.clear();
     this.resumeTokens.clear();
+    for (const timer of this.accountBroadcastTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.accountBroadcastTimers.clear();
+    this.accountLastBroadcastAt.clear();
     logger.info('Server stopped');
   }
 }

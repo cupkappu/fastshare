@@ -25,6 +25,9 @@ export default function App() {
     discoveryEnabled: relayDiscoveryEnabled,
     pairingConfig: relayPairingConfig,
     disconnectGraceMs: relayDisconnectGraceMs,
+    identity: relayIdentity,
+    accountDiscoveryEnabled: relayAccountDiscoveryEnabled,
+    devicesLoading: relayDevicesLoading,
     refreshClients,
     pairWithDiscovered: pairRelayWithDiscovered,
     connectWithCode: relayConnectWithCode,
@@ -50,6 +53,9 @@ export default function App() {
     discoveryEnabled: p2pDiscoveryEnabled,
     pairingConfig: p2pPairingConfig,
     disconnectGraceMs: p2pDisconnectGraceMs,
+    identity: p2pIdentity,
+    accountDiscoveryEnabled: p2pAccountDiscoveryEnabled,
+    devicesLoading: p2pDevicesLoading,
     connect: connectP2PDevice,
     connectWithCode: p2pConnectWithCode,
     disconnect: p2pDisconnect,
@@ -80,6 +86,9 @@ export default function App() {
   const modeDisconnectGraceMs =
     mode === 'relay' ? relayDisconnectGraceMs : p2pDisconnectGraceMs;
   const modeRegistered = mode === 'relay' ? relayRegistered : p2pRegistered;
+  const modeIdentity = mode === 'relay' ? relayIdentity : p2pIdentity;
+  const modeAccountDiscoveryEnabled =
+    mode === 'relay' ? relayAccountDiscoveryEnabled : p2pAccountDiscoveryEnabled;
 
   useEffect(() => {
     if (!pendingPair || qrSessionsClearedRef.current) {
@@ -437,12 +446,24 @@ export default function App() {
       ? '当前浏览器未提供 Web Crypto (crypto.subtle)：文件校验将使用本地打包的 SHA-256 实现，传输功能保持可用。'
       : '';
 
-  const pairingNotice = modeDiscoveryEnabled
-    ? '可信 LAN 发现已由服务端显式启用（TRUSTED_LAN_DISCOVERY）：仅用于可信局域网；所有会话仍由服务端授权。'
-    : `公网模式（默认）：不注册广播、不列出设备，不能凭 ID 交互；仅通过服务端一次性配对码或 QR 连接。配对码有效期 ${Math.max(
+  const pairingNotice = modeAccountDiscoveryEnabled
+    ? `同帳號模式：已驗證 ${
+        modeIdentity.account ?? ''
+      }；僅列出同帳號在線裝置（不含本機），點選裝置即建立配對（不自動連線）。仍可使用一次性配對碼或 QR（有效期 ${Math.max(
         1,
         Math.round(modePairingConfig.codeTtlMs / 1000)
-      )} 秒，最多 ${modePairingConfig.maxAttempts} 次尝试。已建立连接不会因时间过期；双方都断开后保留 ${graceSeconds} 秒重连宽限（resume token），期间可自动重连。`;
+      )} 秒，最多 ${modePairingConfig.maxAttempts} 次嘗試）。已建立連線不會因時間過期；雙方都斷開後保留 ${graceSeconds} 秒重連寬限（resume token）。`
+    : modeIdentity.mode === 'header'
+      ? `身份未驗證（未通過受信代理）：不列出同帳號裝置，僅可使用一次性配對碼或 QR。配對碼有效期 ${Math.max(
+          1,
+          Math.round(modePairingConfig.codeTtlMs / 1000)
+        )} 秒，最多 ${modePairingConfig.maxAttempts} 次嘗試。`
+      : modeDiscoveryEnabled
+        ? '可信 LAN 发现已由服务端显式启用（TRUSTED_LAN_DISCOVERY）：仅用于可信局域网；所有会话仍由服务端授权。'
+        : `公网模式（默认）：不注册广播、不列出设备，不能凭 ID 交互；仅通过服务端一次性配对码或 QR 连接。配对码有效期 ${Math.max(
+            1,
+            Math.round(modePairingConfig.codeTtlMs / 1000)
+          )} 秒，最多 ${modePairingConfig.maxAttempts} 次尝试。已建立连接不会因时间过期；双方都断开后保留 ${graceSeconds} 秒重连宽限（resume token），期间可自动重连。`;
 
   const pairingPanel = (
     <PairingPanel
@@ -465,6 +486,9 @@ export default function App() {
       data-sha256-provider={cryptoCapabilities.sha256Provider}
       data-public-mode={String(modePublicMode)}
       data-discovery-enabled={String(modeDiscoveryEnabled)}
+      data-identity-mode={modeIdentity.mode}
+      data-identity-authenticated={String(modeIdentity.authenticated)}
+      data-account-discovery-enabled={String(modeAccountDiscoveryEnabled)}
       data-pairing-ttl-ms={String(modePairingConfig.codeTtlMs)}
       data-pairing-max-attempts={String(modePairingConfig.maxAttempts)}
       data-disconnect-grace-ms={String(modeDisconnectGraceMs)}
@@ -510,10 +534,17 @@ export default function App() {
       )}
 
       <div
-        className={`mode-notice ${modeDiscoveryEnabled ? 'mode-notice--lan' : 'mode-notice--public'}`}
+        className={`mode-notice ${
+          modeAccountDiscoveryEnabled
+            ? 'mode-notice--account'
+            : modeDiscoveryEnabled
+              ? 'mode-notice--lan'
+              : 'mode-notice--public'
+        }`}
         role="status"
         data-public-mode={String(modePublicMode)}
         data-discovery-enabled={String(modeDiscoveryEnabled)}
+        data-account-discovery-enabled={String(modeAccountDiscoveryEnabled)}
       >
         {pairingNotice}
       </div>
@@ -529,6 +560,8 @@ export default function App() {
                   void pairRelayWithDiscovered(id);
                 }}
                 onRefresh={refreshClients}
+                accountMode={relayAccountDiscoveryEnabled}
+                loading={relayDevicesLoading}
               />
               {relayConnected && relayPeer ? (
                 <div className="connected-device">
@@ -562,7 +595,13 @@ export default function App() {
           ) : (
             <div className="p2p-device-section">
               <div className="p2p-header">
-                <h3>Online Devices ({p2pDiscoveryEnabled ? discoveredDevices.length : 0})</h3>
+                <h3>
+                  {p2pAccountDiscoveryEnabled ? 'Same-account devices' : 'Online Devices'} (
+                  {p2pDiscoveryEnabled || p2pAccountDiscoveryEnabled
+                    ? discoveredDevices.length
+                    : 0}
+                  )
+                </h3>
                 <button onClick={refreshDevices} className="refresh-btn">
                   Refresh
                 </button>
@@ -598,13 +637,19 @@ export default function App() {
               ) : (
                 <>
                   <div className="p2p-devices">
-                    {!p2pDiscoveryEnabled ? (
+                    {!p2pDiscoveryEnabled && !p2pAccountDiscoveryEnabled ? (
                       <p className="no-devices public-discovery-note">
                         Public mode: device discovery and broadcasts are disabled. Pair with a
                         one-time code.
                       </p>
+                    ) : p2pDevicesLoading && discoveredDevices.length === 0 ? (
+                      <p className="no-devices loading-devices">Loading devices...</p>
                     ) : discoveredDevices.length === 0 ? (
-                      <p className="no-devices">No other devices found</p>
+                      <p className="no-devices">
+                        {p2pAccountDiscoveryEnabled
+                          ? 'No other same-account devices online'
+                          : 'No other devices found'}
+                      </p>
                     ) : (
                       <ul className="device-items">
                         {discoveredDevices.map((device) => (

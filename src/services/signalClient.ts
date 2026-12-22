@@ -197,6 +197,10 @@ class SignalClient {
     return this.request('lan-connect', { to }, 'pair-established');
   }
 
+  accountConnect(to: string): Promise<PairEstablishedPayload> {
+    return this.request('account-connect', { to }, 'pair-established');
+  }
+
   sendOffer(sessionId: string, to: string, sdp: RTCSessionDescriptionInit) {
     this.send({
       type: 'offer',

@@ -35,6 +35,15 @@ server-issued, short-lived, single-use code.
   successful resume and replay is rejected. Explicit Disconnect/Unpair revokes
   immediately with no grace. Grace expiry cleans the session, transfers, and
   tokens.
+- **Same-account discovery + click-to-connect (Phase 2, opt-in)**: when
+  `IDENTITY_MODE=header` and a shared `PROXY_TOKEN` are configured behind a
+  trusted proxy that injects `Remote-User` + `X-FastShare-Proxy-Token`,
+  authenticated connections see only other online devices of the **exact same
+  account** on the same endpoint (self excluded, no IP/cross-account data) and
+  clicking a device creates a server-bound session immediately (`account-connect`,
+  no code). No automatic pairing; explicit Disconnect/Unpair revokes immediately
+  and never auto-reconnects. Anonymous/untrusted connections get empty lists
+  exactly like public mode and keep using short-code/QR. Default remains off.
 - **Connection-bound sessions**: the server binds both actual WebSocket
   connections, validates both parties' session membership on every signaling
   and relay message, and rejects forged sources/targets/sessions.
@@ -56,8 +65,10 @@ server-issued, short-lived, single-use code.
   retained only when both `PUBLIC_MODE=false` and `TRUSTED_LAN_DISCOVERY=true`
   are configured deliberately. LAN pairing still creates a server-authoritative
   session.
-- **No IP/proxy-header trust**: identity, authorization, and rate limits never
-  use socket IPs, `X-Forwarded-*`, or client-supplied `from`/`to` routing.
+- **No IP/proxy-header trust by default**: identity, authorization, and rate
+  limits never use socket IPs, `X-Forwarded-*`, `Cf-*`, or client-supplied
+  `from`/`to` routing. Only the explicit opt-in `IDENTITY_MODE=header` path
+  trusts a single token-verified `Remote-User` handshake header (details below).
 
 ## Quick Start
 
@@ -109,6 +120,10 @@ public use.
 | `RELAY_TRANSFER_IDLE_TTL_SECONDS` | `300` | T4 optional relay transfer idle TTL (clamped 1–3600 s), measured from last meta/chunk activity, not creation time; only removes idle in-progress transfers, never sessions. |
 | `TRANSFER_PRUNE_INTERVAL_MS` | `2000` | Optional housekeeping interval for expired codes/transfer idle pruning (clamped 100–60000 ms). |
 | `PORT` / `HOST` | `8459` / `0.0.0.0` | Listening address for HTTP, `/signal`, and relay WebSocket. |
+| `IDENTITY_MODE` | `off` | Phase 2 opt-in. `header` enables same-account discovery/connection only for WebSocket handshakes carrying a valid proxy token + sane single `Remote-User`; unset/`off` ignores all identity headers (Phase 1 behavior). Invalid values fail startup. |
+| `PROXY_TOKEN` | empty | Shared secret (`>=32` chars, no whitespace) injected by the trusted proxy as `X-FastShare-Proxy-Token`. Required when `IDENTITY_MODE=header`; missing/empty/short fails startup closed. Never logged or committed; generate with e.g. `openssl rand -hex 32`. |
+| `ACCOUNT_MAX_DEVICES_PER_ENDPOINT` | `8` | Optional per-account online-device cap per endpoint (clamped 1–64). Registration beyond the cap returns `ACCOUNT_LIMIT_REACHED`. |
+| `ACCOUNT_MAX_SESSIONS_PER_ENDPOINT` | `8` | Optional per-account active-session cap per endpoint (clamped 1–64). |
 
 Trusted LAN test configuration (explicit, isolated lab only; both flags are
 required and any `PUBLIC_MODE=true` + `TRUSTED_LAN_DISCOVERY=true` combination
@@ -117,6 +132,21 @@ refuses startup):
 ```bash
 PUBLIC_MODE=false TRUSTED_LAN_DISCOVERY=true npm run server
 ```
+
+Same-account header identity configuration (only behind the trusted proxy; the
+compose default stays off; never put a real token in git):
+
+```bash
+IDENTITY_MODE=header PROXY_TOKEN="$(openssl rand -hex 32)" npm run server
+```
+
+When `IDENTITY_MODE=header` and `PROXY_TOKEN` is missing/empty/shorter than 32
+chars or contains whitespace, startup fails with a clear error that never
+includes the token. `IDENTITY_MODE=header` cannot be combined with
+`TRUSTED_LAN_DISCOVERY=true` (fail-closed startup conflict): header mode uses
+same-account discovery/click-to-connect, while anonymous connections see empty
+lists exactly like public mode. Without a valid token+`Remote-User` handshake
+the connection is anonymous (code/QR only, empty lists).
 
 ## Plain HTTP, trusted HTTPS, reverse proxy, and outer access control
 
@@ -201,6 +231,34 @@ published port with `0.0.0.0:${PORT:-8459}:8459` in a local compose override
 documented LAN lab flow. Do not enable trusted-LAN discovery or direct LAN
 binding on an untrusted network.
 
+### Same-account header identity trust boundary (Phase 2; ops applies Caddy separately)
+
+FastShare never trusts source IP, `X-Forwarded-*`, `Cf-*`, or client-supplied
+identity headers. The approved ops contract for `share.kifuko.moe` (staged by
+ops, not applied by this branch) is:
+
+- Caddy `forward_auth` covers all paths including `/signal` and `/ws` upgrades
+  (Origin stays checked by Caddy). On the share site only, Caddy strips any
+  client-supplied `Remote-*`, `Cookie`, `Authorization`, and
+  `X-FastShare-Proxy-Token`, then forwards the authenticated exact `Remote-User`
+  (currently `cup` only) and injects the shared `X-FastShare-Proxy-Token`.
+- FastShare accepts identity only at the WebSocket upgrade handshake, only when
+  `IDENTITY_MODE=header`, the single token header matches `PROXY_TOKEN`
+  (constant-time digest compare), and there is exactly one sane `Remote-User`
+  (`^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$`, exact/case-sensitive). Duplicate,
+  multi-value, missing, or malformed headers fail closed to anonymous.
+- The backend must not be exposed as an identity bypass: Caddy reaches it over
+  the Docker network, while local processes can reach `127.0.0.1:8459`; a
+  direct connection without the shared token is anonymous even if it sends
+  `Remote-User`.
+- Ops apply order (documented, not performed here): deploy the FastShare
+  image+env (`IDENTITY_MODE=header`, `PROXY_TOKEN`) first; verify direct
+  no-token connections are fail-closed/anonymous and code/QR still works; then
+  apply the staged Caddy share-site header changes via graceful admin API
+  reload (no restart) and verify spoofed `Remote-User` via the public URL is
+  still anonymous and `/signal` + `/ws` handshakes receive `Remote-User` +
+  token.
+
 ## Usage
 
 ### Pairing (both Relay and P2P modes)
@@ -266,6 +324,23 @@ LAN, the server restores device-list broadcasts and `lan-connect`:
 - Public mode default never exposes these lists/broadcasts; `lan-connect` is
   rejected with `DISCOVERY_DISABLED`.
 
+### Same-account discovery and click-to-connect (Phase 2, opt-in)
+
+When a connection is header-authenticated, the server groups it by exact
+account and shows same-account online devices on the active endpoint (Relay or
+P2P), excluding self; the UI shows loading/empty states and keeps the code/QR
+panel as fallback. Clicking a device sends `account-connect` and immediately
+creates a server-authorized session (`reason: "account"`, normal
+`sessionId`/`from`/`to` per-message checks, rotating resume tokens). There is
+no automatic pairing. `account-connect` for anonymous/untrusted sockets returns
+`IDENTITY_REQUIRED`; cross-account or busy targets return
+`PAIRING_UNAVAILABLE`. Per-account device/session caps and discovery rate
+limits (`RATE_LIMITED`) apply; present updates are throttled and cleaned up on
+disconnect. Explicit Disconnect/Unpair revokes immediately with no grace and
+no auto-reconnect. If the WS handshake lacks valid headers the connection is
+anonymous (empty lists) and falls back to short-code/QR; token resume inside
+T3 grace still works as in Phase 1.
+
 ### Sending files, text, and images
 
 - Select a paired device, then choose a file, type in the shared text box, or
@@ -283,9 +358,15 @@ own server-random opaque `deviceId`; client-supplied `deviceId` values are
 ignored (no probe/conflict oracle and no pre-registration squatting). A
 connection can register only once (`ALREADY_REGISTERED`); mid-session
 re-registration cannot change identity.
+`hello` and `register-ack`/`registered` also include `identity: { mode,
+authenticated, account }` (account is `null` when anonymous) and
+`accountDiscoveryEnabled` (ack only). Authenticated connections receive
+account-scoped `device-list`/`client-list` (`scope: "account"`, self excluded);
+anonymous connections receive the same empty lists as public mode.
 
 - Common: `register`, `generate-short-code`, `verify-short-code`,
   `revoke-short-code`, `resume-session`, `lan-connect` (explicit LAN only),
+  `account-connect` (header-authenticated same-account click-to-connect only),
   `transport-lost` (`/signal` only, transient P2P transport waiting),
   `peer-disconnect` (explicit unpair), `heartbeat`.
 - Pairing/resume results: `pair-established`/`short-code-verified` each carry
@@ -293,18 +374,21 @@ re-registration cannot change identity.
   restored server-issued `deviceId`, and `peerConnected`; `peer-resumed` tells
   the other attached peer that its peer reattached.
 - P2P (`/signal`): `offer`, `answer`, `ice-candidate`, `discover` (empty in
-  public mode); all forwarded messages require matching `sessionId`, server-side
-  `from`/`to`, and reject forged payloads with `FORBIDDEN_*`/`NOT_PAIRED`.
-- Relay (`/ws`): `clients` (empty in public mode), `text`, `file-meta`,
-  `file-chunk`, `file-end`, `file-cancel`; all require the paired session,
-  matching peer/session, and server-authoritative transfer ownership.
+  public/anonymous mode; account-scoped when header-authenticated); all
+  forwarded messages require matching `sessionId`, server-side `from`/`to`, and
+  reject forged payloads with `FORBIDDEN_*`/`NOT_PAIRED`.
+- Relay (`/ws`): `clients` (empty in public/anonymous mode; account-scoped when
+  header-authenticated), `text`, `file-meta`, `file-chunk`, `file-end`,
+  `file-cancel`; all require the paired session, matching peer/session, and
+  server-authoritative transfer ownership.
 - Explicit `peer-disconnect` revokes immediately (no grace); socket close and
   P2P `transport-lost` are transient and retain the session waiting/grace with
   hashed one-time resume tokens. Wrong-endpoint code verifies do not count
   per-code failures/burn the code. Grace expiry cleans session/transfers/tokens.
 
-See `specs/001-webrtc-file-share/contracts/signaling-api.md` for the v2 contract
-and error codes.
+See `specs/001-webrtc-file-share/contracts/signaling-api.md` for the v2.5
+contract and error codes (`IDENTITY_REQUIRED`, `ACCOUNT_LIMIT_REACHED`,
+`RATE_LIMITED`, plus all Phase 1 codes).
 
 ## Security model
 
@@ -313,6 +397,17 @@ and error codes.
   stored as an index key, and never yields `DEVICE_ID_IN_USE`. Routing and
   authorization use the socket's paired session; the own server ID is shared
   with the peer only after pairing (or in explicitly enabled LAN lists).
+- **Header identity (Phase 2 opt-in)**: `IDENTITY_MODE=header` +
+  `PROXY_TOKEN` validates the single `X-FastShare-Proxy-Token` handshake header
+  with constant-time SHA-256 digest comparison and requires exactly one sane
+  `Remote-User` (`[A-Za-z0-9][A-Za-z0-9._@-]{0,63}`, exact/case-sensitive).
+  Anything missing/invalid/duplicate is anonymous fail-closed; the server never
+  falls back to client-supplied `Remote-User` and never uses IP or other proxy
+  headers. Identity is evaluated only at the WS upgrade; same-account lists are
+  exact-account scoped, carry no IP fields, and never leak to anonymous or
+  other-account sockets. Caps: 8 online devices / 8 active sessions per account
+  per endpoint (tunable); discovery limited to 10 req/s/connection; presence
+  broadcasts coalesced (~200 ms). Token and account values are never logged.
 - **Pairing code**: generated with `crypto.randomInt`; stored server-side by
   SHA-256 hash only; deleted when consumed/expired/revoked; consumed hashes kept
   only until original expiry to reject replay; never included in logs/errors.
@@ -358,8 +453,9 @@ and error codes.
   rejected as `SHORT_CODE_INVALID` without counting a per-code failure or
   burning the code (the per-connection verify window still applies), so
   wrong-mode scans cannot DoS a valid code.
-- **No IP/proxy dependency**: no `remoteAddress`, `X-Forwarded-*`, or proxy
-  header is used for auth or rate limits.
+- **No IP/proxy dependency**: no `remoteAddress`, `X-Forwarded-*`, or `Cf-*`
+  header is used for auth or rate limits; only the explicit header-identity
+  path reads the token-verified `Remote-User` handshake header.
 - **No code logging**: server and client log only message/event types, never
   code values; tests assert codes absent from server and browser logs.
 
@@ -535,8 +631,16 @@ with the bundled SHA-256 fallback.
 - Known limitation: outer-proxy authentication logout does not re-check or
   close an already-established WebSocket; the connection remains until explicit
   Disconnect/Unpair, socket close/network loss, server stop, or explicit
-  revocation. This is accepted for Phase 1 (no mid-session TTL / no auth
-  recheck) and will be revisited with Phase 2 header identity.
+  revocation. Phase 2 header identity is evaluated only at the WS handshake
+  (same known limitation; no mid-session TTL/auth recheck). A later handshake
+  without valid headers is anonymous and falls back to code/QR; token resume
+  inside grace still works, but a fresh authenticated connection without a
+  token needs click-to-connect or code/QR.
+- Known limitation: header identity requires the trusted proxy to strip
+  client-supplied identity/token headers and inject the shared token; never
+  expose FastShare directly as an identity bypass. Same-account discovery is
+  opt-in and exact-account scoped; no automatic pairing/reconnect after explicit
+  unpair.
 - Known limitation: after P2P WebRTC transport loss (`transport-lost`) while
   both WebSockets stay attached, the session waits without auto-renegotiating
   RTC; recovery requires a WebSocket reconnect/reload (resume) or explicit
@@ -582,4 +686,10 @@ Third-party template files listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICE
   cleaned), `RESUME_ALREADY_ATTACHED` (valid token presented while its slot is
   already attached; not consumed). Pair again with a new code/QR after invalid
   or expired resume.
+- Same-account errors: `IDENTITY_REQUIRED` (`account-connect` without trusted
+  header identity), `ACCOUNT_LIMIT_REACHED` (per-account device/session cap),
+  `RATE_LIMITED` (too many discovery requests). With `IDENTITY_MODE=header`,
+  missing/invalid proxy token or `Remote-User` at the WS handshake means
+  anonymous (empty lists, short-code/QR only); check reverse-proxy header
+  stripping/injection and that the WS upgrade carries both headers.
 - For connection diagnostics and proxy notes, see `CONNECTION_DIAGNOSIS.md`.
