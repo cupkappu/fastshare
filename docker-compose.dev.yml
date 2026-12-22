@@ -1,5 +1,7 @@
 # Local development with hot reload
 # Run: docker compose -f docker-compose.dev.yml up
+# Same-account header identity defaults off; enabled only with explicit
+# IDENTITY_MODE=header and a 32+ char PROXY_TOKEN from a trusted injecting proxy.
 #
 # Public mode is the default: pair through one-time codes; discovery/broadcast
 # are off. For trusted-LAN smoke testing only, set both PUBLIC_MODE=false and
@@ -29,6 +31,8 @@ services:
       - DISCONNECT_GRACE_SECONDS=${DISCONNECT_GRACE_SECONDS:-300}
       - RELAY_TRANSFER_IDLE_TTL_SECONDS=${RELAY_TRANSFER_IDLE_TTL_SECONDS:-300}
       - TRANSFER_PRUNE_INTERVAL_MS=${TRANSFER_PRUNE_INTERVAL_MS:-2000}
+      - IDENTITY_MODE=${IDENTITY_MODE:-off}
+      - PROXY_TOKEN=${PROXY_TOKEN:-}
     volumes:
       - ./src:/app/src
       - ./server:/app/server
@@ -52,3 +56,5 @@ services:
       - DISCONNECT_GRACE_SECONDS=${DISCONNECT_GRACE_SECONDS:-300}
       - RELAY_TRANSFER_IDLE_TTL_SECONDS=${RELAY_TRANSFER_IDLE_TTL_SECONDS:-300}
       - TRANSFER_PRUNE_INTERVAL_MS=${TRANSFER_PRUNE_INTERVAL_MS:-2000}
+      - IDENTITY_MODE=${IDENTITY_MODE:-off}
+      - PROXY_TOKEN=${PROXY_TOKEN:-}

@@ -17,8 +17,11 @@
 # Authelia covering HTTP, /signal, and /ws). For isolated trusted-LAN direct
 # access only, explicitly override the published port to
 # 0.0.0.0:${PORT:-8459}:8459 with a local compose override (or use
-# docker-compose.test-p2p.yml for the documented LAN lab flow). Never use proxy
-# headers as identity.
+# docker-compose.test-p2p.yml for the documented LAN lab flow). Identity
+# headers are ignored unless IDENTITY_MODE=header and PROXY_TOKEN are explicitly
+# configured for a trusted proxy (default remains off/Phase 1); never commit a
+# real PROXY_TOKEN. Optional per-account caps default to 8 devices/sessions per
+# endpoint.
 
 services:
   fastshare:
@@ -38,6 +41,8 @@ services:
       - DISCONNECT_GRACE_SECONDS=${DISCONNECT_GRACE_SECONDS:-300}
       - RELAY_TRANSFER_IDLE_TTL_SECONDS=${RELAY_TRANSFER_IDLE_TTL_SECONDS:-300}
       - TRANSFER_PRUNE_INTERVAL_MS=${TRANSFER_PRUNE_INTERVAL_MS:-2000}
+      - IDENTITY_MODE=${IDENTITY_MODE:-off}
+      - PROXY_TOKEN=${PROXY_TOKEN:-}
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8459/"]
       interval: 30s

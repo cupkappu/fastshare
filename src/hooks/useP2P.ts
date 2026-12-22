@@ -4,6 +4,7 @@ import { P2PConnection, createP2PConnection } from '../services/p2pConnection';
 import { p2pFileTransfer } from '../services/p2pFileTransfer';
 import { p2pTextShare } from '../services/p2pTextShare';
 import {
+  IdentityInfo,
   PairEstablishedPayload,
   PairingConfig,
   ServerHelloPayload,
@@ -31,6 +32,8 @@ interface ServerConfigState {
   discoveryEnabled: boolean;
   pairing: PairingConfig;
   disconnectGraceMs: number;
+  identity: IdentityInfo;
+  accountDiscoveryEnabled: boolean;
 }
 
 const DEFAULT_PAIRING: PairingConfig = {
@@ -38,11 +41,19 @@ const DEFAULT_PAIRING: PairingConfig = {
   maxAttempts: 5,
 };
 
+const DEFAULT_IDENTITY: IdentityInfo = {
+  mode: 'off',
+  authenticated: false,
+  account: null,
+};
+
 const DEFAULT_SERVER_CONFIG: ServerConfigState = {
   publicMode: true,
   discoveryEnabled: false,
   pairing: DEFAULT_PAIRING,
   disconnectGraceMs: DEFAULT_DISCONNECT_GRACE_MS,
+  identity: DEFAULT_IDENTITY,
+  accountDiscoveryEnabled: false,
 };
 
 function isOffererRole(role: string): boolean {
@@ -73,6 +84,9 @@ export interface UseP2PReturn {
   discoveryEnabled: boolean;
   pairingConfig: PairingConfig;
   disconnectGraceMs: number;
+  identity: IdentityInfo;
+  accountDiscoveryEnabled: boolean;
+  devicesLoading: boolean;
   connect: (deviceId: string) => Promise<void>;
   connectWithCode: (shortCode: string) => Promise<void>;
   disconnect: () => void;
@@ -96,7 +110,7 @@ export function useP2P(): UseP2PReturn {
   const [shortCodeExpiry, setShortCodeExpiry] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [serverConfig, setServerConfig] = useState<ServerConfigState>(DEFAULT_SERVER_CONFIG);
-
+  const [devicesLoading, setDevicesLoading] = useState(false);
   const connectionRef = useRef<P2PConnection | null>(null);
   const sessionRef = useRef<ActiveSession | null>(null);
   const deviceIdRef = useRef<string>('');
@@ -419,6 +433,20 @@ export function useP2P(): UseP2PReturn {
     if (!raw) {
       return;
     }
+    const previous = serverConfigRef.current;
+    const nextIdentity: IdentityInfo = raw.identity
+      ? {
+          mode: typeof raw.identity.mode === 'string' ? raw.identity.mode : 'off',
+          authenticated: raw.identity.authenticated === true,
+          account: typeof raw.identity.account === 'string' ? raw.identity.account : null,
+        }
+      : previous.identity;
+    const nextAccountDiscoveryEnabled =
+      typeof raw.accountDiscoveryEnabled === 'boolean'
+        ? raw.accountDiscoveryEnabled
+        : raw.identity
+          ? raw.identity.authenticated === true
+          : previous.accountDiscoveryEnabled;
     const next: ServerConfigState = {
       publicMode: typeof raw.publicMode === 'boolean' ? raw.publicMode : true,
       discoveryEnabled: raw.discoveryEnabled === true,
@@ -437,6 +465,8 @@ export function useP2P(): UseP2PReturn {
         typeof raw.disconnectGraceMs === 'number'
           ? raw.disconnectGraceMs
           : DEFAULT_DISCONNECT_GRACE_MS,
+      identity: nextIdentity,
+      accountDiscoveryEnabled: nextAccountDiscoveryEnabled,
     };
     serverConfigRef.current = next;
     setServerConfig(next);
@@ -494,28 +524,42 @@ export function useP2P(): UseP2PReturn {
             discoveryEnabled?: boolean;
             pairing?: PairingConfig;
             disconnectGraceMs?: number;
+            identity?: IdentityInfo;
+            accountDiscoveryEnabled?: boolean;
           };
           setRegistered(true);
           if (typeof payload?.deviceId === 'string') {
             deviceIdRef.current = payload.deviceId;
             localStorage.setItem('p2p-device-id', payload.deviceId);
           }
-          if (payload?.pairing || typeof payload?.disconnectGraceMs === 'number') {
+          if (
+            payload?.pairing ||
+            typeof payload?.disconnectGraceMs === 'number' ||
+            payload?.identity ||
+            typeof payload?.accountDiscoveryEnabled === 'boolean'
+          ) {
             applyServerConfig({
               publicMode: serverConfigRef.current.publicMode,
               discoveryEnabled: payload.discoveryEnabled === true,
               pairing: payload.pairing || serverConfigRef.current.pairing,
               disconnectGraceMs:
-                typeof payload.disconnectGraceMs === 'number'
+                typeof payload?.disconnectGraceMs === 'number'
                   ? payload.disconnectGraceMs
                   : serverConfigRef.current.disconnectGraceMs,
+              identity: payload?.identity,
+              accountDiscoveryEnabled: payload?.accountDiscoveryEnabled,
             });
           }
-          if (payload?.discoveryEnabled) {
+          const config = serverConfigRef.current;
+          if (config.discoveryEnabled || config.accountDiscoveryEnabled) {
+            if (config.accountDiscoveryEnabled) {
+              setDevicesLoading(true);
+            }
             signalClient.discover();
           } else {
             discoveredDevicesRef.current = [];
             setDiscoveredDevices([]);
+            setDevicesLoading(false);
           }
           const token = tokenRef.current;
           if (token && !resumePendingRef.current) {
@@ -525,12 +569,12 @@ export function useP2P(): UseP2PReturn {
           break;
         }
         case 'device-list': {
-          const devices = (
-            message.payload as { devices?: P2PDevice[] }
-          ).devices;
+          const payload = message.payload as { devices?: P2PDevice[] };
+          const devices = payload.devices;
           const nextDevices = Array.isArray(devices) ? devices : [];
           discoveredDevicesRef.current = nextDevices;
           setDiscoveredDevices(nextDevices);
+          setDevicesLoading(false);
           break;
         }
         case 'short-code-generated': {
@@ -693,6 +737,7 @@ export function useP2P(): UseP2PReturn {
         setRegistered(false);
         discoveredDevicesRef.current = [];
         setDiscoveredDevices([]);
+        setDevicesLoading(false);
         if (sessionRef.current) {
           enterWaiting();
         } else {
@@ -732,12 +777,15 @@ export function useP2P(): UseP2PReturn {
   const connect = useCallback(
     async (deviceId: string) => {
       try {
-        if (!serverConfigRef.current.discoveryEnabled) {
+        const config = serverConfigRef.current;
+        if (!config.accountDiscoveryEnabled && !config.discoveryEnabled) {
           throw new Error('Discovery is disabled; pair with a one-time code');
         }
         setIsConnecting(true);
         setError(null);
-        const result = await signalClient.lanConnect(deviceId);
+        const result = config.accountDiscoveryEnabled
+          ? await signalClient.accountConnect(deviceId)
+          : await signalClient.lanConnect(deviceId);
         const session = establishPair(result);
         await startConnectionWithSession(session);
       } catch (err) {
@@ -854,6 +902,9 @@ export function useP2P(): UseP2PReturn {
     discoveryEnabled: serverConfig.discoveryEnabled,
     pairingConfig: serverConfig.pairing,
     disconnectGraceMs: serverConfig.disconnectGraceMs,
+    identity: serverConfig.identity,
+    accountDiscoveryEnabled: serverConfig.accountDiscoveryEnabled,
+    devicesLoading,
     connect,
     connectWithCode,
     disconnect,

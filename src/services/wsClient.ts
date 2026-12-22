@@ -1,7 +1,6 @@
 import {
   Message,
   PairEstablishedPayload,
-  PairingConfig,
   ServerHelloPayload,
 } from '../types';
 
@@ -198,6 +197,10 @@ class WSClient {
     return this.request('lan-connect', { to }, 'pair-established');
   }
 
+  accountConnect(to: string): Promise<PairEstablishedPayload> {
+    return this.request('account-connect', { to }, 'pair-established');
+  }
+
   sendText(sessionId: string, to: string, text: string) {
     this.send({
       type: 'text',
@@ -274,7 +277,7 @@ class WSClient {
     return this.deviceId;
   }
 
-  getServerConfig(): { publicMode: boolean; discoveryEnabled: boolean; pairing: PairingConfig } | null {
+  getServerConfig(): ServerHelloPayload | null {
     return this.serverConfig;
   }
 

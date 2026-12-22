@@ -1,6 +1,6 @@
 # Signaling and Relay Server API Contract
 
-**Version**: 2.4 (public-mode pairing + session authorization + TTL/grace/resume tokens + QR mode-aware fragment pairing + transient P2P transport waiting)
+**Version**: 2.5 (Phase 2 same-account trusted-header identity, account-scoped device discovery, click-to-connect `account-connect`, per-account caps/rate limits; preserves Phase 1 TTL/grace/resume/QR/public mode)
 **Protocol**: WebSocket
 **Endpoints**: `/signal` (P2P pairing/signaling), `/` or `/ws` (Relay)
 
@@ -29,9 +29,36 @@
   server-side `session`; every forwarded P2P signaling message and every Relay
   text/file/control message is validated against that session and both
   connection memberships.
-- The server ignores socket IP addresses, `X-Forwarded-*` headers, and
+- The server ignores socket IP addresses, `X-Forwarded-*`, `Cf-*`, and
   client-supplied routing fields. Forwarded `from`/`to`/`sessionId` are written
   from server-known state. Mismatched payload fields are rejected, not trusted.
+- **Header identity (Phase 2, opt-in, default off)**: `IDENTITY_MODE=header`
+  plus a shared `PROXY_TOKEN` (>=32 chars, no whitespace; startup fails closed
+  if missing/short/invalid, never logged) enables same-account identity. A
+  WebSocket upgrade is authenticated **only** when its HTTP handshake carries
+  exactly one `X-FastShare-Proxy-Token` header matching `PROXY_TOKEN`
+  (constant-time SHA-256 digest comparison) and exactly one sane `Remote-User`
+  header (`^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$`, exact/case-sensitive, no
+  multi-value/duplicate/ambiguous headers). Any missing/invalid/duplicate
+  token or user header yields an anonymous connection (fail-closed): no device
+  list, no account discovery, no `account-connect`; it may still use
+  short-code/QR if public mode permits. The server never falls back to a
+  client-supplied `Remote-User`, never uses `X-Forwarded-*`/`Cf-*`/source IP
+  for identity or authorization, evaluates headers only at the upgrade
+  handshake, and never logs the token or `Remote-User` value. When
+  `IDENTITY_MODE` is off/unset, all identity headers are ignored and behavior
+  is identical to Phase 1. Trusted proxy deployment must strip client-supplied
+  `Remote-*`/`Cookie`/`Authorization`/`X-FastShare-Proxy-Token`, then inject
+  `Remote-User` and `X-FastShare-Proxy-Token`, and must never expose the
+  backend as an identity bypass. Authenticated connections are grouped by
+  exact account; device lists/broadcasts contain only online registered
+  connections of the same account & endpoint (self excluded, no IP/address
+  fields). Anonymous/untrusted connections see empty lists exactly like public
+  mode. Per-account caps per endpoint: 8 online devices and 8 active sessions
+  (optional env tuning `ACCOUNT_MAX_DEVICES_PER_ENDPOINT` /
+  `ACCOUNT_MAX_SESSIONS_PER_ENDPOINT`, clamped 1–64); account discovery
+  requests are rate-limited (10 per second per connection,
+  `RATE_LIMITED`); presence broadcasts are coalesced/throttled (~200 ms).
 - **TTL semantics**:
   - **T1** `PAIRING_CODE_TTL_SECONDS` (default 120 s, clamped 1–300 s) governs
     only unpaired one-time codes/QR. It never expires an established session.
@@ -93,6 +120,19 @@
 - Known limitation: outer-proxy auth logout does not re-check or close an
   already-established WebSocket; the connection remains until Disconnect,
   socket close, server stop, or explicit revocation (no mid-session TTL).
+- Phase 2 identity limitation: proxy logout does not re-check or close an
+  already-established authenticated WebSocket (same known limitation as Phase
+  1; no mid-session TTL/auth recheck). Header identity is evaluated only at
+  the WebSocket handshake; a later handshake without valid headers is
+  anonymous (fallback to code/QR). Existing rotating `resumeToken` semantics
+  remain unchanged and coherent for both anonymous and header-authenticated
+  sessions: within T3 grace/waiting, reconnect and present the token (identity
+  headers are not required for token resume; a missing-header reconnect is
+  anonymous and sees no account list but can still resume its token, while a
+  fresh header-authenticated connection without a token needs click-to-connect
+  or code/QR). Explicit Disconnect/Unpair still revokes immediately and never
+  auto-reconnects/re-pairs; same-account devices never auto-pair (click-to-
+  connect only, plan A).
 - `TRUSTED_LAN_DISCOVERY=true` requires `PUBLIC_MODE=false`; any
   `PUBLIC_MODE=true` (or unset, default true) combined with
   `TRUSTED_LAN_DISCOVERY=true` is a fail-closed startup configuration error.
@@ -100,6 +140,10 @@
   restored; `lan-connect` creates the same server-authorized session before
   signaling. Default public mode rejects `lan-connect` with
   `DISCOVERY_DISABLED`.
+  `IDENTITY_MODE=header` cannot be combined with `TRUSTED_LAN_DISCOVERY=true`
+  (fail-closed startup configuration error): authenticated connections use
+  same-account discovery/click-to-connect only, and anonymous connections in
+  header mode always see empty lists exactly like public mode.
 
 ## Connection greeting
 
@@ -117,13 +161,24 @@ Immediately after either WebSocket opens, the server sends:
       "maxAttempts": 5,
       "verifyWindowMs": 60000
     },
-    "disconnectGraceMs": 300000
-  }
+    "disconnectGraceMs": 300000,
+    "identity": {
+      "mode": "header",
+      "authenticated": true,
+      "account": "cup"
+    }
 }
 ```
 
 `disconnectGraceMs` reflects `DISCONNECT_GRACE_SECONDS * 1000` (0 when grace is
 disabled).
+
+`identity` is evaluated once from the WebSocket upgrade handshake: with
+`IDENTITY_MODE=header` and valid proxy token + sane single `Remote-User`,
+`authenticated` is true and `account` is that exact string; otherwise (or when
+mode is off) `{ mode: "off" | "header", authenticated: false, account: null }`.
+Anonymous connections receive no account label, no device/peer metadata, and
+no proactive lists.
 
 No connection/device ID or peer metadata is included. Server-issued own
 `deviceId` is returned only in the registration ack.
@@ -153,6 +208,8 @@ Ack `register-ack` on `/signal`, `registered` on relay:
     "name": "own display name only",
     "publicMode": true,
     "discoveryEnabled": false,
+    "identity": { "mode": "header", "authenticated": true, "account": "cup" },
+    "accountDiscoveryEnabled": true,
     "pairing": { "codeTtlMs": 120000, "maxAttempts": 5 },
     "disconnectGraceMs": 300000,
     "timestamp": 0
@@ -165,6 +222,13 @@ it never contains other devices' IDs/names, never reveals whether a supplied
 ID exists, and never allocates a client-chosen ID. Duplicate/replayed `register`
 on the same connection returns `ALREADY_REGISTERED` and does not change its
 identity or session.
+`identity` mirrors the handshake identity (`authenticated:false, account:null`
+when anonymous or mode off). `accountDiscoveryEnabled` is true only for a
+header-authenticated connection. In that case the server also sends/broadcasts
+account-scoped `device-list`/`client-list` messages (same endpoint, exact
+account, self excluded; anonymous connections see none). Per-account device cap
+(default 8 online devices per endpoint) rejects additional registration with
+`ACCOUNT_LIMIT_REACHED`.
 
 ### `generate-short-code`
 
@@ -325,6 +389,14 @@ auto-renegotiate RTC; clients show waiting until a WebSocket reconnect/reload
 intervals (the old connection may still be closing during a network blip); if
 retries are exhausted the error is surfaced without consuming the token.
 
+Header identity and resume: `resumeToken` remains the proof of session
+membership for both anonymous and header-authenticated sessions; identity
+headers are not required to resume inside T3 grace/waiting. If a reconnect
+handshake lacks valid identity headers it is anonymous (no account list) but
+may still present its token; a fresh header-authenticated connection without a
+token must click-to-connect (`account-connect`) or use code/QR. Explicit
+unpair never auto-resumes.
+
 ### `lan-connect` (explicit trusted LAN only)
 
 Payload `{ "to": "discovered-device-id" }`. Rejected with
@@ -333,6 +405,24 @@ unpaired sender and unpaired registered target on the same endpoint. Atomically
 creates a session (`reason: "trusted-lan"`) and sends `pair-established` to both
 (`role: "initiator"` / `"responder"`) with the same `sessionId` and peer info.
 Busy/invalid target returns `PAIRING_UNAVAILABLE`.
+
+### `account-connect` (header identity only, Phase 2)
+
+Payload `{ "to": "same-account-device-id" }`. Requires `IDENTITY_MODE=header`
+with a trusted handshake identity (`conn.account`); anonymous/untrusted
+connections get `IDENTITY_REQUIRED` (no client-supplied `Remote-User` fallback).
+Requires registered, unpaired sender and unpaired registered target on the same
+endpoint with the **exact same account**; cross-account/wrong/busy/self targets
+return `PAIRING_UNAVAILABLE` without revealing whether the ID belongs to
+another account. No automatic pairing exists: clicking a same-account device in
+the UI sends this message. Atomically creates a session (`reason: "account"`)
+and sends `pair-established` to both (`role: "initiator"` / `"responder"`) with
+the same `sessionId`, peer info, and each side's own rotating `resumeToken`.
+Per-account session cap (`ACCOUNT_MAX_SESSIONS_PER_ENDPOINT`, default 8 per
+endpoint) returns `ACCOUNT_LIMIT_REACHED`; the same cap is enforced inside
+session creation for other pairing paths (surfaced as `PAIRING_UNAVAILABLE`).
+Per-message session authorization (`sessionId`/`from`/`to` checks, forged
+rejection, disconnect cleanup) is identical to short-code/LAN sessions.
 
 ### `transport-lost`
 
@@ -394,16 +484,32 @@ forwarded payloads with authoritative `sessionId`, `from`, `fromName`, `to`.
 - `ice-candidate`: payload `{ sessionId, from?, to?, candidate }`. Peer receives
   `ice-candidate`; sender receives `ice-candidate-forwarded`.
 - `discover`: returns `device-list` with `devices: []`, `discoveryEnabled:false`,
-  `publicMode:true` in public mode. In explicit trusted-LAN mode returns the
-  registered device list excluding self and the server broadcasts updates.
+  `publicMode:true` in public mode for anonymous connections. Header-authenticated
+  connections always receive account-scoped `device-list`
+  (`{ devices, discoveryEnabled: false, publicMode, scope: "account",
+  accountDiscoveryEnabled: true }`; entries `{ deviceId, displayName, status:
+  "online", lastSeenAt }`, self excluded, exact account only). In explicit
+  trusted-LAN mode anonymous connections receive the legacy LAN list (all
+  registered excluding self); authenticated connections stay account-scoped.
+  Account discovery requests are limited to 10/second/connection (`RATE_LIMITED`)
+  and presence broadcasts are coalesced (~200 ms).
 
-In explicit trusted-LAN mode, the server broadcasts `device-list` payload:
+In explicit trusted-LAN mode (anonymous connections), `device-list` payload:
 
 ```json
 { "devices": [{ "deviceId": "...", "displayName": "...", "status": "online", "lastSeenAt": 0 }], "discoveryEnabled": true, "publicMode": false }
 ```
 
-No IP/address fields are included.
+In header-account mode, authenticated `device-list` payload:
+
+```json
+{ "devices": [{ "deviceId": "...", "displayName": "...", "status": "online", "lastSeenAt": 0 }], "discoveryEnabled": false, "publicMode": true, "scope": "account", "accountDiscoveryEnabled": true }
+```
+
+No IP/address fields are included. Same-account broadcast/presence updates are
+throttled and sent only to open registered connections of the same account on
+the same endpoint; cleanup on disconnect and explicit unpair revoke sessions
+immediately.
 
 ## Relay (`/` or `/ws`) — paired session required
 
@@ -414,10 +520,14 @@ session get `FORBIDDEN_*` and no forwarding.
 
 ### `clients`
 
-Returns `client-list`; public mode: `{ "clients": [], "discoveryEnabled": false,
-"publicMode": true }`. Trusted LAN mode lists registered relay connections
-excluding self: `{ clientId, name, connectedAt }`; broadcasts updates on
-register/close.
+Returns `client-list`; public mode/anonymous: `{ "clients": [],
+"discoveryEnabled": false, "publicMode": true }`. Header-authenticated
+connections receive account-scoped `{ "clients": [{ clientId, name,
+connectedAt }], "discoveryEnabled": false, "publicMode": true, "scope":
+"account", "accountDiscoveryEnabled": true }` excluding self, exact account
+only; broadcasts/cleanup/throttle/rate limits mirror `/signal`. Trusted LAN mode
+(anonymous connections) retains the legacy all-registered list excluding self
+`{ clientId, name, connectedAt }`.
 
 ### `text`
 
@@ -489,6 +599,9 @@ subsequent chunks/ends for old transfer IDs return `NOT_PAIRED` /
 | `RESUME_ALREADY_ATTACHED` | Valid token presented while its session slot is already attached (not consumed) |
 | `PAIRING_UNAVAILABLE` | Target unavailable/busy or session creation failed |
 | `DISCOVERY_DISABLED` | `lan-connect` rejected in public mode |
+| `IDENTITY_REQUIRED` | `account-connect` attempted without trusted header identity |
+| `ACCOUNT_LIMIT_REACHED` | Per-account online-device or active-session cap hit |
+| `RATE_LIMITED` | Account discovery request rate limit hit |
 | `TRANSFER_EXISTS` / `TOO_MANY_TRANSFERS` | Relay transfer map limits |
 | `TRANSFER_NOT_FOUND` | Unknown/cleaned/cancelled relay transfer |
 | `FORBIDDEN_TRANSFER` | Sender/party does not own relay transfer |
@@ -503,18 +616,25 @@ subsequent chunks/ends for old transfer IDs return `NOT_PAIRED` /
   `RELAY_TRANSFER_IDLE_TTL_SECONDS`, clamped 1–3600 s) measured from the last
   meta/chunk activity, not creation time; housekeeping interval configurable via
   `TRANSFER_PRUNE_INTERVAL_MS` (clamped 100–60000 ms).
-- Short codes and resume tokens are never logged or persisted in plaintext;
-  server logs contain only event labels and internal connection identifier (no
-  IP, no proxy header, no code, no token, no peer metadata in public mode).
-  Resume tokens are stored server-side as SHA-256 hashes only and kept
-  client-side in memory/`sessionStorage` only (never URLs/logs/analytics).
+- Short codes, resume tokens, `PROXY_TOKEN`, and `Remote-User` values are never
+  logged or persisted in plaintext; server logs contain only event labels,
+  internal connection identifier, and an `authenticated` boolean (no IP, no
+  proxy header value, no account string, no code, no token, no peer metadata in
+  public mode). Resume tokens are stored server-side as SHA-256 hashes only and
+  kept client-side in memory/`sessionStorage` only (never URLs/logs/analytics).
 - `DISCONNECT_GRACE_SECONDS` defaults to 300 s (0–3600 s, 0 disables grace).
   Grace cleanup removes the session, its transfers, and its resume tokens;
   active sessions are never expired by T1/T4.
-- Server does not use IP addresses or proxy headers for auth/limiting. WS
-  Origin headers are not validated; keep trusted-LAN discovery isolated and use
+- Header identity (`IDENTITY_MODE=header`, `PROXY_TOKEN`) defaults off; startup
+  fails closed if token is missing/empty/shorter than 32 chars/whitespace.
+  Only the proxy token + `Remote-User` handshake headers are trusted; IP
+  addresses, `X-Forwarded-*`, `Cf-*`, and client-supplied `Remote-*` are never
+  used for identity/authorization/rate limiting. Same-account discovery is
+  exact-account scoped and never leaks cross-account lists; anonymous untrusted
+  connections see empty lists. WS Origin headers are still not validated; use
   outer access control (Caddy + Authelia covering all paths including `/signal`
-  and `/ws` for remote exposure).
+  and `/ws` for remote exposure) and never expose the backend as an identity
+  bypass.
 - Standard codes: all message types above are case-sensitive; JSON only.
 
 ## Version history
@@ -527,3 +647,4 @@ subsequent chunks/ends for old transfer IDs return `NOT_PAIRED` /
 | 2.2 | Phase 1 TTL semantics (T1 code-only, T2 no active-session TTL, T3 both-disconnected reconnect grace, T4 transfer-idle-only), one-time rotating resume tokens, `resume-session`/`pair-resumed`/`peer-resumed`, waiting-state notifications, QR `#pair=` fragment pairing with local QR generation |
 | 2.3 | Mode-aware QR fragment `#pair=<CODE>&mode=p2p\|relay` with endpoint switch before auto-submit; wrong-endpoint code attempts do not count per-code failures/burn; waiting attached client can verify a new code; `transport-lost` transient P2P transport waiting (no revoke/token loss, T3 only after both WS disconnect); client retry for `RESUME_ALREADY_ATTACHED` |
 | 2.4 | QR flow clears existing mode session tokens before auto-resume/pairing (no two live sessions on same-tab reload); failed verification from waiting client preserves waiting session/tokens (abandon only on success or explicit unpair); clarified transport-waiting recovery limitation and resume renegotiation wording |
+| 2.5 | Phase 2 opt-in header identity (`IDENTITY_MODE=header` + `PROXY_TOKEN`, `X-FastShare-Proxy-Token`, single sane `Remote-User`), handshake-only fail-closed anonymous fallback, same-account discovery/broadcast/list scoping, click-to-connect `account-connect` (no auto pairing), per-account device/session caps and presence/discovery rate limits, no token/account logging; Phase 1 TTL/grace/resume/QR/public-mode behavior preserved |
