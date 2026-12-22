@@ -8,7 +8,7 @@
 ## Phase 1 (2026-12-22): TTL semantics, reconnect grace, resume tokens, QR pairing
 
 **Branch**: `feat/phase1-ttl-qr` (based on `main` at `d3b6643`)
-**PR**: https://github.com/cupkappu/fastshare/pull/4 (draft, open; code commit `7c77d792bd1ad0323f6201cd535eb8d7045407e8`, test-timing/report commit `ec3358457a71e578f71a3461f9a6f79c130e6b49`, followed by review-blocker fix commit(s) on the same branch)
+**PR**: https://github.com/cupkappu/fastshare/pull/4 (draft, open; code commit `7c77d792bd1ad0323f6201cd535eb8d7045407e8`, test-timing/report commit `ec3358457a71e578f71a3461f9a6f79c130e6b49`, review-blocker fix commit `8396b4eaf02e53c20e2ae22162ff29f95f55b291`, followed by a report-only commit on the same branch)
 **Deployment**: none. Not merged. Not deployed. No production/Caddy changes, real domains, devices, or secrets used; all verification used isolated loopback servers, synthetic data, and local browser contexts.
 **Scope**: Phase 1 only. No header identity, account discovery, or Caddy changes (Phase 2). Public-mode isolation, server-generated IDs, no IP/proxy trust, and all existing pairing/session authorization invariants are preserved.
 
@@ -53,7 +53,7 @@ Non-blocking review notes:
 | Protocol/security (existing + Phase 1) | `CI=true PLAYWRIGHT_PORT=5373 npx playwright test tests/e2e/protocol-security.spec.ts tests/e2e/phase1-ttl-qr-protocol.spec.ts --workers=1 --retries=0` | PASS — 15/15 (8 existing protocol-security + 7 Phase 1; part of full suite; Phase 1 protocol spec also passed standalone 7/7) |
 | Full Playwright suite | `CI=true PLAYWRIGHT_PORT=5373 PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" npx playwright test --workers=1 --retries=0 --reporter=line` | **52 passed (2.5m)** with zero retries after blocker fixes (36 existing + 7 Phase 1 protocol + 9 Phase 1 browser) |
 | Compose config | `docker compose -f docker-compose.yml config` (+ dev/test-p2p) | PASS — all three compose configs render `DISCONNECT_GRACE_SECONDS=300`; main compose remains loopback-only `host_ip: 127.0.0.1`, published `8459` |
-| Remote GitHub Actions CI | run `50971740895` (PR #4, code commit `7c77d792bd`): `build` + `test` jobs on Ubuntu/Node 20 | **build PASS (20s), test PASS (2m23s)**; `docker` job skipped by workflow (push-only). Final branch head is a test-timing/report-only follow-up (browser test grace window 3s, verify window 60s; no runtime changes) and triggers the same workflow. |
+| Remote GitHub Actions CI | run `50976134860` (PR #4, blocker-fix commit `8396b4eaf0`): `build` + `test` jobs on Ubuntu/Node 20 | **build PASS (18s), test PASS (2m42s)**; `docker` job skipped by workflow (push-only). Earlier runs `50971740895` and `50972346671` also passed build+test. Final branch head is a report-only follow-up and triggers the same workflow. |
 
 Phase 1 coverage (automated):
 - `tests/e2e/phase1-ttl-qr-protocol.spec.ts` (7 tests): config bounds; T1/T4 do not expire active sessions; one-peer disconnect waiting past grace; both-disconnect T3 grace; valid resume with token rotation; replay/wrong-endpoint rejection; `RESUME_ALREADY_ATTACHED` non-consumption; grace expiry cleanup of session/transfers/tokens; explicit unpair immediate revoke (including while peer offline); new-code abandonment of waiting session; grace=0; invalid token metadata isolation; wrong-endpoint attempts do not burn codes (active/used); waiting attached client verifies a new code; `transport-lost` validation/waiting/no-revoke/resume-clear/explicit-unpair; no short code/resume token in server logs.
