@@ -77,6 +77,8 @@ export function useWebSocket(): UseWebSocketReturn {
   const serverConfigRef = useRef<ServerConfigState>(DEFAULT_SERVER_CONFIG);
   const tokenRef = useRef<string | null>(readStoredResumeToken());
   const resumePendingRef = useRef(false);
+  const resumeRetryTimerRef = useRef<number | null>(null);
+  const resumeRetryCountRef = useRef(0);
 
   const storeToken = useCallback((token: string | null) => {
     tokenRef.current = token;
@@ -91,7 +93,36 @@ export function useWebSocket(): UseWebSocketReturn {
     }
   }, []);
 
+  const clearResumeRetry = useCallback(() => {
+    if (resumeRetryTimerRef.current !== null) {
+      window.clearTimeout(resumeRetryTimerRef.current);
+      resumeRetryTimerRef.current = null;
+    }
+    resumeRetryCountRef.current = 0;
+  }, []);
+
+  const scheduleResumeRetry = useCallback(() => {
+    if (resumeRetryTimerRef.current !== null) {
+      return true;
+    }
+    if (resumeRetryCountRef.current >= 10) {
+      return false;
+    }
+    resumeRetryCountRef.current += 1;
+    resumeRetryTimerRef.current = window.setTimeout(() => {
+      resumeRetryTimerRef.current = null;
+      const token = tokenRef.current;
+      if (!token || !wsClient.isConnected()) {
+        return;
+      }
+      resumePendingRef.current = true;
+      wsClient.resumeSession(token);
+    }, 500);
+    return true;
+  }, []);
+
   const clearLocalPairing = useCallback(() => {
+    clearResumeRetry();
     sessionRef.current = null;
     fileTransferService.clearSession();
     setPairedPeer(null);
@@ -100,7 +131,7 @@ export function useWebSocket(): UseWebSocketReturn {
     setShortCode(null);
     setShortCodeExpiry(null);
     storeToken(null);
-  }, [storeToken]);
+  }, [clearResumeRetry, storeToken]);
 
   const establishPair = useCallback(
     (payload: PairEstablishedPayload, peerConnected = true) => {
@@ -125,6 +156,7 @@ export function useWebSocket(): UseWebSocketReturn {
         localStorage.setItem('fastshare-relay-device-id', payload.deviceId);
         wsClient.setDeviceId(payload.deviceId);
       }
+      clearResumeRetry();
       codeRef.current = null;
       setShortCode(null);
       setShortCodeExpiry(null);
@@ -174,6 +206,7 @@ export function useWebSocket(): UseWebSocketReturn {
       }
       switch (message.type) {
         case 'hello':
+          clearResumeRetry();
           resumePendingRef.current = false;
           applyServerConfig(message.payload as ServerHelloPayload);
           setConnected(true);
@@ -340,7 +373,9 @@ export function useWebSocket(): UseWebSocketReturn {
           if (payload?.originalType === 'resume-session') {
             resumePendingRef.current = false;
             if (payload.code === 'RESUME_ALREADY_ATTACHED') {
-              setError(formatPairingError(payload, 'Session is already active'));
+              if (!scheduleResumeRetry()) {
+                setError(formatPairingError(payload, 'Session is already active'));
+              }
               break;
             }
             clearLocalPairing();
@@ -362,6 +397,7 @@ export function useWebSocket(): UseWebSocketReturn {
         return;
       }
       if (state === 'closed') {
+        clearResumeRetry();
         setConnected(false);
         setRegistered(false);
         setClients([]);
@@ -387,11 +423,12 @@ export function useWebSocket(): UseWebSocketReturn {
       active = false;
       // Do not send peer-disconnect here: page unload/reload is a transient
       // disconnect and should be resumable. Explicit Unpair/Disconnect sends it.
+      clearResumeRetry();
       unsubMessage();
       unsubState();
       wsClient.disconnect();
     };
-  }, [applyServerConfig, clearLocalPairing, establishPair]);
+  }, [applyServerConfig, clearLocalPairing, clearResumeRetry, establishPair, scheduleResumeRetry]);
 
   const generateShortCode = useCallback(async () => {
     try {

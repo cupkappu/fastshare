@@ -408,6 +408,9 @@ export class FileTransferServer {
       case 'peer-disconnect':
         this.handlePeerDisconnect(conn, payload);
         return;
+      case 'transport-lost':
+        this.handleTransportLost(conn, payload);
+        return;
       case 'discover':
         if (conn.endpoint !== 'signal') {
           this.sendError(conn, 'INVALID_FORMAT', 'discover is only valid on /signal', type);
@@ -709,8 +712,14 @@ export class FileTransferServer {
       return;
     }
     if (conn.session) {
-      this.sendError(conn, 'ALREADY_PAIRED', 'Already paired', 'verify-short-code');
-      return;
+      const membership = this.getAttachedMembership(conn);
+      if (!membership || this.isMemberAttached(membership.session, membership.otherSlot)) {
+        this.sendError(conn, 'ALREADY_PAIRED', 'Already paired', 'verify-short-code');
+        return;
+      }
+      // A client still attached to a retained waiting session (e.g. an old
+      // client without a resume token) may abandon it by verifying a new code.
+      this.endSession(membership.session, 'new-pairing', { notify: false });
     }
 
     const now = Date.now();
@@ -745,14 +754,20 @@ export class FileTransferServer {
       return;
     }
 
-    const usedUntil = this.usedCodeHashes.get(hash);
-    if (usedUntil !== undefined) {
-      if (usedUntil > now) {
+    const usedRecord = this.usedCodeHashes.get(hash);
+    if (usedRecord !== undefined) {
+      if (usedRecord.expiresAt > now) {
+        if (usedRecord.endpoint !== conn.endpoint) {
+          // Wrong endpoint: reject like an unknown code without counting a
+          // per-code failure or burning a code from the other endpoint.
+          this.sendError(conn, 'SHORT_CODE_INVALID', 'Short code not found', 'verify-short-code');
+          return;
+        }
         this.failCodeVerification(
           conn,
           null,
           hash,
-          usedUntil,
+          usedRecord.expiresAt,
           now,
           'SHORT_CODE_USED',
           'Short code has already been used'
@@ -763,7 +778,7 @@ export class FileTransferServer {
     }
 
     const entry = this.codesByHash.get(hash);
-    if (!entry || entry.endpoint !== conn.endpoint) {
+    if (!entry) {
       this.failCodeVerification(
         conn,
         null,
@@ -773,6 +788,14 @@ export class FileTransferServer {
         'SHORT_CODE_INVALID',
         'Short code not found'
       );
+      return;
+    }
+    if (entry.endpoint !== conn.endpoint) {
+      // Valid code presented on the wrong endpoint (e.g. a QR scanned in the
+      // wrong mode): reject without recording a per-code failure so repeated
+      // wrong-endpoint attempts cannot burn/DoS the valid code. The
+      // per-connection verify window above still applies.
+      this.sendError(conn, 'SHORT_CODE_INVALID', 'Short code not found', 'verify-short-code');
       return;
     }
 
@@ -821,7 +844,7 @@ export class FileTransferServer {
     // Atomic one-time claim: consume the code and bind both authenticated sockets
     // before any further message can be processed.
     this.removeCodeEntry(entry);
-    this.usedCodeHashes.set(hash, entry.expiresAt);
+    this.usedCodeHashes.set(hash, { expiresAt: entry.expiresAt, endpoint: entry.endpoint });
 
     const created = this.createSession(entry.owner, conn, 'short-code', conn.endpoint, {
       a: 'generator',
@@ -938,6 +961,7 @@ export class FileTransferServer {
     if (
       !session ||
       session.closed ||
+      session.transportWaiting ||
       !conn.peer ||
       conn.peer.session !== session ||
       conn.peer.ws.readyState !== WebSocket.OPEN
@@ -1012,6 +1036,63 @@ export class FileTransferServer {
       });
     }
     this.endSession(session, reason, { notify: false });
+  }
+
+  handleTransportLost(conn, payload) {
+    if (conn.endpoint !== 'signal') {
+      this.sendError(conn, 'INVALID_FORMAT', 'transport-lost is only valid on /signal', 'transport-lost');
+      return;
+    }
+    if (!conn.registered) {
+      this.sendError(conn, 'NOT_REGISTERED', 'Register first', 'transport-lost');
+      return;
+    }
+    const membership = this.getAttachedMembership(conn);
+    if (!membership) {
+      this.sendError(conn, 'NOT_PAIRED', 'Pairing required', 'transport-lost');
+      return;
+    }
+    const { session, otherSlot } = membership;
+    if (!isPlainObject(payload)) {
+      this.sendError(conn, 'INVALID_FORMAT', 'Invalid payload', 'transport-lost');
+      return;
+    }
+    if (payload.sessionId !== session.id) {
+      this.sendError(conn, 'FORBIDDEN_SESSION', 'Message does not belong to this session', 'transport-lost');
+      return;
+    }
+    if (payload.from !== undefined && payload.from !== conn.deviceId) {
+      this.sendError(conn, 'FORBIDDEN_SOURCE', 'Message source does not match connection', 'transport-lost');
+      return;
+    }
+    const peer = session[otherSlot];
+    if (payload.to !== undefined && payload.to !== peer.deviceId) {
+      this.sendError(conn, 'FORBIDDEN_TARGET', 'Message target is not your paired peer', 'transport-lost');
+      return;
+    }
+    const reason =
+      typeof payload.reason === 'string'
+        ? payload.reason.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64)
+        : 'transport-disconnected';
+    // Transient P2P transport loss: keep the session and resume tokens, mark
+    // the session waiting (no forwarding), and notify the peer. T3 grace still
+    // starts only after BOTH WebSocket peers disconnect.
+    session.transportWaiting = true;
+    if (this.isMemberAttached(session, otherSlot)) {
+      this.send(peer.ws, {
+        type: 'peer-disconnect',
+        payload: {
+          sessionId: session.id,
+          from: conn.deviceId,
+          to: peer.deviceId,
+          reason,
+          sessionRetained: true,
+          peerConnected: false,
+          graceUntil: null,
+        },
+      });
+    }
+    logger.info('P2P transport waiting', { endpoint: session.endpoint });
   }
 
   handleP2POffer(conn, payload) {
@@ -1406,6 +1487,7 @@ export class FileTransferServer {
       closed: false,
       transfers: new Map(),
       graceUntil: null,
+      transportWaiting: false,
       resumeTokenHashes: { a: null, b: null },
     };
     this.sessions.set(id, session);
@@ -1514,8 +1596,10 @@ export class FileTransferServer {
     this.resumeTokens.delete(hash);
     session.resumeTokenHashes[slot] = null;
     const newToken = this.issueResumeToken(session, slot);
-    // A reattached peer means at least one peer is connected again: cancel grace.
+    // A reattached peer means at least one peer is connected again: cancel grace
+    // and clear any P2P transport-waiting state so renegotiation can proceed.
     session.graceUntil = null;
+    session.transportWaiting = false;
 
     // Restore the server-issued opaque identity bound to this session slot.
     if (this.discoveryEnabled) {
@@ -1607,6 +1691,7 @@ export class FileTransferServer {
     }
     session.closed = true;
     session.graceUntil = null;
+    session.transportWaiting = false;
     this.sessions.delete(session.id);
     this.revokeResumeToken(session, 'a');
     this.revokeResumeToken(session, 'b');
@@ -1720,8 +1805,8 @@ export class FileTransferServer {
         this.removeCodeEntry(entry);
       }
     }
-    for (const [hash, expiresAt] of this.usedCodeHashes.entries()) {
-      if (expiresAt <= now) {
+    for (const [hash, record] of this.usedCodeHashes.entries()) {
+      if (record.expiresAt <= now) {
         this.usedCodeHashes.delete(hash);
       }
     }

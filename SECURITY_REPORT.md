@@ -8,7 +8,7 @@
 ## Phase 1 (2026-12-22): TTL semantics, reconnect grace, resume tokens, QR pairing
 
 **Branch**: `feat/phase1-ttl-qr` (based on `main` at `d3b6643`)
-**PR**: https://github.com/cupkappu/fastshare/pull/4 (draft, open; code commit `7c77d792bd1ad0323f6201cd535eb8d7045407e8`, followed by a test-timing/report commit on the same branch)
+**PR**: https://github.com/cupkappu/fastshare/pull/4 (draft, open; code commit `7c77d792bd1ad0323f6201cd535eb8d7045407e8`, test-timing/report commit `ec3358457a71e578f71a3461f9a6f79c130e6b49`, followed by review-blocker fix commit(s) on the same branch)
 **Deployment**: none. Not merged. Not deployed. No production/Caddy changes, real domains, devices, or secrets used; all verification used isolated loopback servers, synthetic data, and local browser contexts.
 **Scope**: Phase 1 only. No header identity, account discovery, or Caddy changes (Phase 2). Public-mode isolation, server-generated IDs, no IP/proxy trust, and all existing pairing/session authorization invariants are preserved.
 
@@ -25,20 +25,39 @@
 9. **UI/TTL**: connected state shows no expiry countdown; code countdown appears only before pairing; waiting/reconnecting shows peer-offline/reconnect status plus the configured grace window; explicit Disconnect remains available; P2P/Relay partial transfers still transition to visible `Error` states on explicit or transient disconnect; explicit Disconnect clears both sides immediately.
 10. **Config/docs/contract/tests**: added `DISCONNECT_GRACE_SECONDS` to `.env.example` and all compose files; updated `README.md`, `SECURITY_REPORT.md`, `specs/001-webrtc-file-share/contracts/signaling-api.md` (v2.2), `specs/001-webrtc-file-share/spec.md`, `THIRD_PARTY_NOTICES.md`; added protocol and browser tests (see below).
 
+### Independent review blocker fixes (PR #4)
+
+Two blocking findings from independent review of head `ec335845` were fixed on the same branch:
+
+1. **P2P QR pairing failed / burned codes on wrong endpoint**
+   - QR payload is now mode-aware: `<current origin>/#pair=<CODE>&mode=p2p|relay` (fragment, never query). `PairingPanel` receives the active mode; the scanning page parses both code and mode, switches the UI to the encoded Relay/P2P mode, waits for that endpoint's WebSocket registration, then auto-submits `verify-short-code` on the matching endpoint before removing the fragment via `history.replaceState`. Legacy links without `mode` fall back to the current mode; manual entry always uses the current mode.
+   - Server `verify-short-code`: a valid code presented on the wrong endpoint (active or used) is rejected as `SHORT_CODE_INVALID` **without** incrementing the per-submitted-code failure counter or burning the code (the per-connection verify window still applies). This prevents repeated wrong-mode scans from causing `MAX_ATTEMPTS_REACHED` DoS. Tests verify 5 wrong-endpoint attempts do not burn the code, then the correct endpoint pairs; wrong-endpoint used replay returns invalid while same-endpoint replay returns `SHORT_CODE_USED`.
+   - Old-client waiting fallback: a connection still attached to a retained waiting session (peer offline, e.g. old client without resume token) may verify a new code; the server abandons the waiting session (revokes its tokens) and establishes the new session. Tested.
+   - Browser tests: P2P first-scan QR switches Relay default page to P2P, auto-submits on `/signal`, connects over WebRTC, and syncs text; repeated `mode=relay` scans of a valid P2P code do not burn it and the correct `mode=p2p` scan still pairs. Relay QR tests updated for `&mode=relay`.
+
+2. **P2P WebRTC transport `disconnected`/`failed`/`closed` was treated as explicit unpair**
+   - Client `useP2P` no longer sends `peer-disconnect` or clears the session/resume token on transport state loss. It clears RTC/channels/partial transfers, shows waiting, and sends a new `/signal` message `transport-lost` (`{ sessionId, from?, to?, reason? }`). Offer-handling/offer-creation failures also use `transport-lost` waiting instead of revoking.
+   - Server `transport-lost` validates P2P endpoint/membership/session/from/to (`INVALID_FORMAT` on non-`/signal`, `NOT_PAIRED`/`FORBIDDEN_*` on bad input), marks `session.transportWaiting = true`, notifies the attached peer with `peer-disconnect` `{ sessionRetained: true, peerConnected: false, graceUntil: null, reason }`, keeps the session and resume tokens, and rejects session messages with `NOT_PAIRED` while waiting. T3 grace still starts only after **both** WebSocket peers disconnect. Successful `resume-session` clears `transportWaiting` so RTC renegotiation proceeds; explicit `peer-disconnect` still revokes immediately and kills tokens.
+   - Browser tests force `connectionstatechange` to `disconnected` and `failed` via the probe: both sides show waiting, tokens remain unchanged, reload/resume renegotiates WebRTC, both-WS-disconnect grace resume works, and explicit Disconnect still clears immediately. Protocol tests cover `transport-lost` validation, no revocation/token loss across grace, resume clearing waiting, and explicit unpair immediate revoke.
+
+Non-blocking review notes:
+- Old client without token on a waiting session verifying a new code returned `ALREADY_PAIRED`: fixed (waiting session is abandoned on successful new-code verification) and tested in protocol spec.
+- Client did not retry `RESUME_ALREADY_ATTACHED` on network-blip reconnect: fixed in both hooks (keep token, retry up to 10 times at 500 ms intervals; error surfaced only if exhausted). Browser test opens a second connection with the still-attached token, closes the original, and verifies the retry reattaches/rotates the token without clearing it.
+
 ### Verification evidence (Phase 1)
 
 | Check | Command | Result |
 | --- | --- | --- |
 | Type check | `npm run type-check` | PASS (`tsc --noEmit`) |
 | Build | `npm run build` | PASS — `dist/index.html`, `dist/assets/index-BuR7N_St.css`, `dist/assets/index-DgSQ-TGc.js` (246.23 kB / 77.14 kB gzip) |
-| Protocol/security (existing + Phase 1) | `CI=true PLAYWRIGHT_PORT=5373 npx playwright test tests/e2e/protocol-security.spec.ts tests/e2e/phase1-ttl-qr-protocol.spec.ts --workers=1 --retries=0` | PASS — 13/13 (8 existing protocol-security + 5 Phase 1; part of full suite; existing suite also passed standalone 8/8) |
-| Full Playwright suite | `CI=true PLAYWRIGHT_PORT=5373 PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" npx playwright test --workers=1 --retries=0 --reporter=line` | **47 passed (2.7m)** with zero retries (36 existing + 5 Phase 1 protocol + 6 Phase 1 browser) |
+| Protocol/security (existing + Phase 1) | `CI=true PLAYWRIGHT_PORT=5373 npx playwright test tests/e2e/protocol-security.spec.ts tests/e2e/phase1-ttl-qr-protocol.spec.ts --workers=1 --retries=0` | PASS — 15/15 (8 existing protocol-security + 7 Phase 1; part of full suite; Phase 1 protocol spec also passed standalone 7/7) |
+| Full Playwright suite | `CI=true PLAYWRIGHT_PORT=5373 PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" npx playwright test --workers=1 --retries=0 --reporter=line` | **52 passed (2.5m)** with zero retries after blocker fixes (36 existing + 7 Phase 1 protocol + 9 Phase 1 browser) |
 | Compose config | `docker compose -f docker-compose.yml config` (+ dev/test-p2p) | PASS — all three compose configs render `DISCONNECT_GRACE_SECONDS=300`; main compose remains loopback-only `host_ip: 127.0.0.1`, published `8459` |
 | Remote GitHub Actions CI | run `50971740895` (PR #4, code commit `7c77d792bd`): `build` + `test` jobs on Ubuntu/Node 20 | **build PASS (20s), test PASS (2m23s)**; `docker` job skipped by workflow (push-only). Final branch head is a test-timing/report-only follow-up (browser test grace window 3s, verify window 60s; no runtime changes) and triggers the same workflow. |
 
 Phase 1 coverage (automated):
-- `tests/e2e/phase1-ttl-qr-protocol.spec.ts` (5 tests): config bounds; T1/T4 do not expire active sessions; one-peer disconnect waiting past grace; both-disconnect T3 grace; valid resume with token rotation; replay/wrong-endpoint rejection; `RESUME_ALREADY_ATTACHED` non-consumption; grace expiry cleanup of session/transfers/tokens; explicit unpair immediate revoke (including while peer offline); new-code abandonment of waiting session; grace=0; invalid token metadata isolation; no short code/resume token in server logs.
-- `tests/e2e/phase1-ttl-qr-browser.spec.ts` (6 tests): QR payload `origin/#pair=CODE`, local-only QR (no external requests), auto-submit after registration, `history.replaceState` fragment removal, manual fallback, expired/used/invalid/max-attempts clear UI; connected UI has no expiry countdown; active session survives short T1/T4; one-peer waiting past grace with partial relay transfer error cleanup; resume with rotated token and replay rejection; both-reload grace resume; grace expiry cleanup + old-token rejection; P2P reload resume with WebRTC text sync; explicit Disconnect immediate revoke/clear; grace=0 behavior; no short code/token in browser or server logs.
+- `tests/e2e/phase1-ttl-qr-protocol.spec.ts` (7 tests): config bounds; T1/T4 do not expire active sessions; one-peer disconnect waiting past grace; both-disconnect T3 grace; valid resume with token rotation; replay/wrong-endpoint rejection; `RESUME_ALREADY_ATTACHED` non-consumption; grace expiry cleanup of session/transfers/tokens; explicit unpair immediate revoke (including while peer offline); new-code abandonment of waiting session; grace=0; invalid token metadata isolation; wrong-endpoint attempts do not burn codes (active/used); waiting attached client verifies a new code; `transport-lost` validation/waiting/no-revoke/resume-clear/explicit-unpair; no short code/resume token in server logs.
+- `tests/e2e/phase1-ttl-qr-browser.spec.ts` (9 tests): QR payload `origin/#pair=CODE&mode=p2p|relay`, local-only QR (no external requests), auto-submit after registration on matching endpoint, `history.replaceState` fragment removal, manual fallback, expired/used/invalid/max-attempts clear UI; P2P first-scan QR switches mode/endpoint and connects, repeated wrong-mode scans do not burn the code; connected UI has no expiry countdown; active session survives short T1/T4; one-peer waiting past grace with partial relay transfer error cleanup; resume with rotated token and replay rejection; both-reload grace resume; grace expiry cleanup + old-token rejection; P2P reload resume with WebRTC text sync; P2P transport `disconnected`/`failed` waiting without token loss, reload/grace resume, explicit Disconnect clear; `RESUME_ALREADY_ATTACHED` client retry; grace=0 behavior; no short code/token in browser or server logs.
 - Existing 36 tests (`basic`, `protocol-security`, `public-browser-e2e`, `secure-context-e2e`, `shared-textbox-*`) remain green.
 
 ### Known limitations (Phase 1)
@@ -51,7 +70,7 @@ Phase 1 coverage (automated):
 ### Cleanup checklist (Phase 1)
 
 - [x] Local test backends stopped; no test listeners left on test ports (5373/8459 verified free); temporary `/tmp/fastshare-*` logs and generated Playwright artifacts removed after verification.
-- [x] Local browser spec re-run after test-timing tweak (grace 3s / verify window 60s, no runtime changes): 6/6 passed in 41.9s; full 47-test suite passed 47/47 on the code commit.
+- [x] Local browser spec after blocker fixes: 9/9 passed (41.0s); Phase 1 protocol spec: 7/7 passed (19.1s); full 52-test suite passed 52/52 (2.5m); type-check/build/smoke PASS.
 - [x] No production systems, real domains, external devices, credentials, Caddy config, or deployment changes; no merge/deploy performed.
 - [x] No short codes or resume tokens persisted in server logs, repo files, URLs, or analytics; tests assert absence from server and browser logs and URLs.
 - [x] Changes confined to the feature branch `feat/phase1-ttl-qr`; PR opened for review only.

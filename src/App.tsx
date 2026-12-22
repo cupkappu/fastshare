@@ -65,8 +65,8 @@ export default function App() {
   const [mode, setMode] = useState<TransferMode>('relay');
   const [shortCodeInput, setShortCodeInput] = useState('');
   const [showShortCodeModal, setShowShortCodeModal] = useState(false);
-  const [pendingPairCode, setPendingPairCode] = useState<string | null>(() =>
-    readPairCodeFromHash()
+  const [pendingPair, setPendingPair] = useState<PendingPair | null>(() =>
+    readPairFromHash()
   );
   const pairSubmitStartedRef = useRef(false);
 
@@ -81,11 +81,25 @@ export default function App() {
   const modeRegistered = mode === 'relay' ? relayRegistered : p2pRegistered;
 
   useEffect(() => {
-    const code = pendingPairCode;
-    if (!code || !modeRegistered || pairSubmitStartedRef.current) {
+    if (pendingPair?.mode && pendingPair.mode !== mode) {
+      // QR carries the endpoint mode; switch UI/endpoint before auto-submit so
+      // the code is never sent to the wrong WebSocket endpoint.
+      setMode(pendingPair.mode);
+    }
+  }, [pendingPair, mode]);
+
+  useEffect(() => {
+    if (!pendingPair || pairSubmitStartedRef.current) {
+      return;
+    }
+    if (pendingPair.mode && pendingPair.mode !== mode) {
+      return;
+    }
+    if (!modeRegistered) {
       return;
     }
     pairSubmitStartedRef.current = true;
+    const { code } = pendingPair;
     void (async () => {
       try {
         if (mode === 'relay') {
@@ -95,10 +109,10 @@ export default function App() {
         }
       } finally {
         clearPairFragment();
-        setPendingPairCode(null);
+        setPendingPair(null);
       }
     })();
-  }, [pendingPairCode, modeRegistered, mode, relayConnectWithCode, p2pConnectWithCode]);
+  }, [pendingPair, modeRegistered, mode, relayConnectWithCode, p2pConnectWithCode]);
 
   useEffect(() => {
     const handleFileIncoming = ((event: CustomEvent) => {
@@ -423,6 +437,7 @@ export default function App() {
       expiresAt={currentShortCodeExpiry}
       codeTtlMs={modePairingConfig.codeTtlMs}
       maxAttempts={modePairingConfig.maxAttempts}
+      mode={mode}
       onGenerate={handleGenerateCode}
       onRevoke={handleRevokeCode}
       onEnterCode={() => setShowShortCodeModal(true)}
@@ -647,20 +662,35 @@ export default function App() {
   );
 }
 
-function readPairCodeFromHash(): string | null {
+interface PendingPair {
+  code: string;
+  mode?: TransferMode;
+}
+
+function readPairFromHash(): PendingPair | null {
   const hash = window.location.hash;
   if (!hash.startsWith('#pair=')) {
     return null;
   }
-  const raw = hash.slice('#pair='.length).split('&')[0];
+  const params = new URLSearchParams(hash.slice(1));
+  const raw = params.get('pair');
   if (!raw) {
     return null;
   }
+  let code = raw;
   try {
-    return decodeURIComponent(raw).trim().toUpperCase() || null;
+    code = decodeURIComponent(raw);
   } catch {
-    return raw.trim().toUpperCase() || null;
+    // Keep raw value; server validation rejects malformed codes.
   }
+  code = code.trim().toUpperCase();
+  if (!code) {
+    return null;
+  }
+  const rawMode = (params.get('mode') || '').trim().toLowerCase();
+  const pairMode: TransferMode | undefined =
+    rawMode === 'p2p' ? 'p2p' : rawMode === 'relay' ? 'relay' : undefined;
+  return { code, mode: pairMode };
 }
 
 function clearPairFragment(): void {

@@ -6,6 +6,7 @@ interface PairingPanelProps {
   expiresAt: number | null;
   codeTtlMs: number;
   maxAttempts: number;
+  mode: 'relay' | 'p2p';
   onGenerate: () => void | Promise<void>;
   onRevoke: () => void;
   onEnterCode: () => void;
@@ -16,6 +17,7 @@ export function PairingPanel({
   expiresAt,
   codeTtlMs,
   maxAttempts,
+  mode,
   onGenerate,
   onRevoke,
   onEnterCode,
@@ -44,7 +46,7 @@ export function PairingPanel({
   const expired = remainingSeconds !== null && remainingSeconds <= 0;
   const ttlSeconds = Math.max(1, Math.round(codeTtlMs / 1000));
   const pairingUrl = shortCode
-    ? `${window.location.origin}/#pair=${encodeURIComponent(shortCode)}`
+    ? `${window.location.origin}/#pair=${encodeURIComponent(shortCode)}&mode=${mode}`
     : null;
 
   const handleCopy = async () => {
@@ -76,6 +78,7 @@ export function PairingPanel({
       className="short-code-section"
       data-ttl-ms={codeTtlMs}
       data-max-attempts={maxAttempts}
+      data-pairing-mode={mode}
     >
       <h4>Connect with One-Time Code</h4>
       <p className="pairing-hint">

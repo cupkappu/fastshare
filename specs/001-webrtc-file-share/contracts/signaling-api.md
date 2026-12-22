@@ -1,6 +1,6 @@
 # Signaling and Relay Server API Contract
 
-**Version**: 2.2 (public-mode pairing + session authorization + TTL/grace/resume tokens + QR fragment pairing)
+**Version**: 2.3 (public-mode pairing + session authorization + TTL/grace/resume tokens + QR mode-aware fragment pairing + transient P2P transport waiting)
 **Protocol**: WebSocket
 **Endpoints**: `/signal` (P2P pairing/signaling), `/` or `/ws` (Relay)
 
@@ -65,22 +65,29 @@
   clients without a token simply cannot resume and fall back to a new code/QR.
 - **QR pairing**: the generator shows a locally generated QR (bundled
   `qrcode-generator`; no external QR service/network call) whose payload is
-  `<current origin>/#pair=<CODE>` using a URL fragment (never a query string),
-  with manual code entry/copy/expiry/revoke retained. A scanning device opens
-  that URL with its system camera; after WebSocket registration the page reads
-  `#pair=CODE`, auto-submits `verify-short-code`, and removes the fragment via
-  `history.replaceState` after the attempt. Same one-time/TTL/attempt rules and
-  error codes as manual codes; no in-app camera scanner. Short codes are never
-  logged.
+  `<current origin>/#pair=<CODE>&mode=p2p|relay` using a URL fragment (never a
+  query string), with manual code entry/copy/expiry/revoke retained. The mode
+  identifies the endpoint that issued the code. A scanning device opens that
+  URL with its system camera; the page parses code and mode, switches to the
+  matching Relay/P2P UI and endpoint, waits for that endpoint's WebSocket
+  registration, then auto-submits `verify-short-code` on the matching endpoint
+  and removes the fragment via `history.replaceState` after the attempt. Legacy
+  QR links without `mode` fall back to the current UI mode; manual code entry
+  always uses the current mode. Same one-time/TTL/attempt rules and error codes
+  as manual codes; no in-app camera scanner. Short codes are never logged.
 - Explicit `peer-disconnect` (UI Disconnect/Unpair or protocol) revokes both
   sides' session bindings, active/pending codes, resume tokens, and in-flight
   relay transfers immediately with no grace. Socket close is a transient
   disconnect: the server detaches that peer, notifies the remaining peer
   (`sessionRetained: true`), and starts grace only after the last peer is
-  disconnected. Clients close old RTC connections/data channels and discard
-  partial transfers on either path, transitioning in-progress incoming/outgoing
-  items to visible `Error` states (`Connection closed` P2P, `Session closed`
-  Relay). Old/consumed/expired codes and old-session messages remain rejected.
+  disconnected. P2P WebRTC transport `disconnected`/`failed`/`closed` is also
+  transient: the client sends `transport-lost`, clears only RTC/channels/UI
+  (waiting), keeps session/tokens, and the server marks the session
+  transport-waiting and notifies the peer; it is not an explicit unpair.
+  Clients close old RTC connections/data channels and discard partial transfers
+  on either path, transitioning in-progress incoming/outgoing items to visible
+  `Error` states (`Connection closed` P2P, `Session closed` Relay).
+  Old/consumed/expired codes and old-session messages remain rejected.
 - Known limitation: outer-proxy auth logout does not re-check or close an
   already-established WebSocket; the connection remains until Disconnect,
   socket close, server stop, or explicit revocation (no mid-session TTL).
@@ -186,17 +193,23 @@ Response:
 { "type": "verify-short-code", "payload": { "shortCode": "XXXXXX-YY" } }
 ```
 
-Checks/accounting (synchronously, before any claim): registered, unpaired,
+Checks/accounting (synchronously, before any claim): registered, unpaired (or
+attached to a retained waiting session where the peer is offline — verifying a
+new code then explicitly abandons that waiting session and revokes its tokens),
 per-connection window not exceeded, checksum/format, per-submitted-code failure
 count below cap, replay tombstone, code exists for same endpoint, not expired,
 not self, owner socket still registered/open/unpaired. Wrong/unknown, expired,
 already-used, self-pair, and owner-unavailable verifies increment the
 per-submitted-code failure counter keyed by the normalized submitted code hash;
 reaching the cap removes any active code entry and burns that submitted hash
-(subsequent attempts get `MAX_ATTEMPTS_REACHED` until expiry/window). On success
-the code is consumed atomically, any other pending codes of both connections are
-revoked, a session is created, and both connections receive results
-(`peer.deviceId` is the peer's server-issued opaque ID):
+(subsequent attempts get `MAX_ATTEMPTS_REACHED` until expiry/window). A valid
+code presented on the wrong endpoint (active or used) is rejected as
+`SHORT_CODE_INVALID` **without** counting a per-code failure or burning the code
+(only the per-connection verify window applies), so wrong-mode scans cannot
+DoS/burn a valid code. On success the code is consumed atomically, any other
+pending codes of both connections are revoked, a session is created, and both
+connections receive results (`peer.deviceId` is the peer's server-issued opaque
+ID):
 
 - Owner/generator receives:
 
@@ -299,7 +312,12 @@ malformed/unknown/replayed/wrong-endpoint/cleaned token → `RESUME_TOKEN_INVALI
 grace elapsed while the session still exists → `RESUME_EXPIRED` (the session is
 cleaned); a currently valid token whose member slot is already attached →
 `RESUME_ALREADY_ATTACHED` (rejected without consuming the token). Rejection
-payloads never include session IDs or peer metadata.
+payloads never include session IDs or peer metadata. On successful resume the
+server also clears any transport-waiting flag so P2P renegotiation can proceed.
+Clients receiving `RESUME_ALREADY_ATTACHED` keep the token and retry up to 10
+times at 500 ms intervals (the old connection may still be closing during a
+network blip); if retries are exhausted the error is surfaced without consuming
+the token.
 
 ### `lan-connect` (explicit trusted LAN only)
 
@@ -309,6 +327,20 @@ unpaired sender and unpaired registered target on the same endpoint. Atomically
 creates a session (`reason: "trusted-lan"`) and sends `pair-established` to both
 (`role: "initiator"` / `"responder"`) with the same `sessionId` and peer info.
 Busy/invalid target returns `PAIRING_UNAVAILABLE`.
+
+### `transport-lost`
+
+P2P-only (`/signal`) transient transport notification. Payload:
+`{ sessionId, from?, to?, reason? }` with the same session/membership checks as
+P2P signaling (`NOT_REGISTERED`, `NOT_PAIRED`, `FORBIDDEN_SESSION`,
+`FORBIDDEN_SOURCE`, `FORBIDDEN_TARGET`; wrong endpoint gets `INVALID_FORMAT`).
+It does **not** revoke the session or resume tokens and does not start T3 grace
+(grace still starts only after both WebSocket peers disconnect). It marks the
+session transport-waiting (session messages are rejected with `NOT_PAIRED`
+while waiting) and notifies the attached peer with `peer-disconnect` payload
+`{ sessionId, from, to, reason, sessionRetained: true, peerConnected: false,
+graceUntil: null }`. A later `resume-session` (or explicit `peer-disconnect`)
+clears/ends the state.
 
 ### `peer-disconnect`
 
@@ -485,3 +517,4 @@ subsequent chunks/ends for old transfer IDs return `NOT_PAIRED` /
 | 2.0 | Public mode default, atomic one-time code pairing, server-bound sessions, full per-message authorization, explicit trusted-LAN opt-in, cleanup |
 | 2.1 | Server-issued registration IDs (client deviceId ignored, no probe/oracle, single registration), fail-closed PUBLIC_MODE/TRUSTED_LAN_DISCOVERY conflict, per-submitted-code failure caps/burn, last-activity relay pruning, partial-transfer disconnect UI cleanup |
 | 2.2 | Phase 1 TTL semantics (T1 code-only, T2 no active-session TTL, T3 both-disconnected reconnect grace, T4 transfer-idle-only), one-time rotating resume tokens, `resume-session`/`pair-resumed`/`peer-resumed`, waiting-state notifications, QR `#pair=` fragment pairing with local QR generation |
+| 2.3 | Mode-aware QR fragment `#pair=<CODE>&mode=p2p\|relay` with endpoint switch before auto-submit; wrong-endpoint code attempts do not count per-code failures/burn; waiting attached client can verify a new code; `transport-lost` transient P2P transport waiting (no revoke/token loss, T3 only after both WS disconnect); client retry for `RESUME_ALREADY_ATTACHED` |
