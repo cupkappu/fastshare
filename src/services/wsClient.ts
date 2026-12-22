@@ -186,6 +186,14 @@ class WSClient {
     return this.request('revoke-short-code', payload, 'short-code-revoked').then(() => undefined);
   }
 
+  resumeSession(resumeToken: string) {
+    this.send({ type: 'resume-session', payload: { resumeToken } });
+  }
+
+  setDeviceId(deviceId: string) {
+    this.deviceId = deviceId;
+  }
+
   lanConnect(to: string): Promise<PairEstablishedPayload> {
     return this.request('lan-connect', { to }, 'pair-established');
   }

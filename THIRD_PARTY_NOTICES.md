@@ -12,3 +12,8 @@ is asserted here. Verify their upstream provenance and license terms
 separately before redistributing them.
 
 All other files are cupkappu's original work unless otherwise noted.
+
+## Bundled runtime dependency
+
+- `qrcode-generator` (MIT, © Kazuhiko Arase) is bundled into the frontend build
+  to render pairing QR codes locally. It performs no network calls.

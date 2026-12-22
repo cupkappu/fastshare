@@ -9,10 +9,29 @@ server-issued, short-lived, single-use code.
 
 - **Public mode by default**: no device discovery, registration broadcasts, or
   client-list events; strangers cannot learn device names/IDs or interact by ID.
-- **One-time pairing codes**: `crypto.randomInt` on the server, stored hashed,
-  never logged, explicit short TTL (default 120 s), per-submitted-code failure
-  cap plus per-connection sliding verify window, atomic single-use claim,
-  replay protection.
+- **One-time pairing codes + QR**: `crypto.randomInt` on the server, stored
+  hashed, never logged, explicit short TTL (default 120 s), per-submitted-code
+  failure cap plus per-connection sliding verify window, atomic single-use
+  claim, replay protection. The pairing panel shows a locally generated QR
+  (bundled `qrcode-generator`, no external QR service) encoding
+  `<origin>/#pair=<CODE>` (URL fragment, never query string) with manual code
+  entry/copy as fallback. A phone/system camera opens the URL; after WebSocket
+  registration the page auto-submits the code and removes the fragment via
+  `history.replaceState`.
+- **Explicit TTL semantics**: T1 code TTL applies only to unpaired one-time
+  codes/QR; T2 active paired sessions have **no TTL** and are never expired or
+  disconnected by time; T3 `DISCONNECT_GRACE_SECONDS` (default 300 s, 0–3600 s,
+  0 disables) starts **only after both peers are disconnected** and keeps the
+  session for reconnect; T4 `RELAY_TRANSFER_IDLE_TTL_SECONDS` only prunes idle
+  in-progress relay transfers and never deletes a session.
+- **Reconnect grace + resume tokens**: short-code/QR sessions issue each peer a
+  high-entropy, one-time, server-issued resume token (stored hashed server-side,
+  never logged; kept client-side in memory/`sessionStorage`). A disconnected
+  peer can reconnect and present its token inside T3 grace (or while the other
+  peer stays connected) to reattach without a new code; tokens rotate on every
+  successful resume and replay is rejected. Explicit Disconnect/Unpair revokes
+  immediately with no grace. Grace expiry cleans the session, transfers, and
+  tokens.
 - **Connection-bound sessions**: the server binds both actual WebSocket
   connections, validates both parties' session membership on every signaling
   and relay message, and rejects forged sources/targets/sessions.
@@ -23,9 +42,12 @@ server-issued, short-lived, single-use code.
   `file-chunk`, `file-end`, `file-cancel`) authorized per paired session;
   disconnect/unpair/reconnect clears both authorizations, old codes, and
   in-flight transfers.
-- **Cleanup on disconnect**: both clients and the server drop pairing state; the
-  frontend closes old RTC peer connections/data channels and discards partial
-  transfers; reconnecting requires a fresh one-time code.
+- **Cleanup on disconnect**: explicit Disconnect/Unpair drops pairing state
+  immediately; transient socket loss keeps a waiting/grace session and lets the
+  peer auto-resume with its token (or fall back to a fresh code/QR when no
+  token is available/valid). The frontend closes old RTC peer
+  connections/data channels and discards partial transfers to visible `Error`
+  states on either path.
 - **Explicit trusted LAN discovery**: legacy discovery/list/broadcast behavior is
   retained only when both `PUBLIC_MODE=false` and `TRUSTED_LAN_DISCOVERY=true`
   are configured deliberately. LAN pairing still creates a server-authoritative
@@ -79,7 +101,8 @@ public use.
 | `PAIRING_CODE_TTL_SECONDS` | `120` | Explicit short lifetime for one-time codes; clamped to 1–300 s by the server. |
 | `PAIRING_CODE_MAX_ATTEMPTS` | `5` | Clamped 1–10. Caps the per-connection sliding verify window and per-submitted-code failures (wrong/expired/used/self/unavailable); reaching the per-code cap invalidates an active code/burns the submitted code hash. |
 | `PAIRING_VERIFY_WINDOW_SECONDS` | `60` | Sliding window for per-connection verification attempt limiting; clamped to 10–600 s. |
-| `RELAY_TRANSFER_IDLE_TTL_SECONDS` | `300` | Optional relay transfer idle TTL (clamped 1–3600 s), measured from last meta/chunk activity, not creation time. |
+| `DISCONNECT_GRACE_SECONDS` | `300` | T3 reconnect grace (clamped 0–3600 s; `0` disables grace and cleans up immediately). Starts only after **both** peers are disconnected; active sessions have no TTL; explicit Disconnect/Unpair revokes immediately with no grace. While one peer stays connected the session waits with no grace timer. Grace expiry cleans session, transfers, and resume tokens. |
+| `RELAY_TRANSFER_IDLE_TTL_SECONDS` | `300` | T4 optional relay transfer idle TTL (clamped 1–3600 s), measured from last meta/chunk activity, not creation time; only removes idle in-progress transfers, never sessions. |
 | `TRANSFER_PRUNE_INTERVAL_MS` | `2000` | Optional housekeeping interval for expired codes/transfer idle pruning (clamped 100–60000 ms). |
 | `PORT` / `HOST` | `8459` / `0.0.0.0` | Listening address for HTTP, `/signal`, and relay WebSocket. |
 
@@ -179,25 +202,49 @@ binding on an untrusted network.
 ### Pairing (both Relay and P2P modes)
 
 1. On device B choose **Generate Short Code**. The server issues a one-time code
-   in `XXXXXX-YY` format (cryptographically random) and displays its short TTL
-   countdown, e.g. `Expires in: 120s`.
-2. On device A choose **Enter Code**, enter the displayed code, and connect.
+   in `XXXXXX-YY` format (cryptographically random) and displays a locally
+   generated QR for `<current origin>/#pair=<CODE>` as the primary view, plus
+   the manual code, copy button, TTL countdown (e.g. `Expires in: 120s`), and
+   revoke button.
+2. On device A either scan the QR with the system camera (opens
+   `<origin>/#pair=<CODE>`; after WebSocket registration the page reads the
+   fragment, auto-submits `verify-short-code`, and removes the fragment with
+   `history.replaceState`) or choose **Enter Code** and type the code manually.
+   There is no in-app camera scanner in this phase; the fragment is never sent
+   to the server/access logs.
 3. The server atomically consumes the code and binds A and B's actual
-   WebSocket connections into one session. Both sides receive a `sessionId` and
-   peer display metadata only after this step.
-4. Codes are single-use, short-lived, attempt-limited, and never logged. The
-   code is invalidated on use, revoke, disconnect, or owner socket close.
+   WebSocket connections into one session. Both sides receive a `sessionId`,
+   peer display metadata, and their own one-time `resumeToken` only after this
+   step.
+4. Codes are single-use, short-lived (T1), attempt-limited, and never logged.
+   The code is invalidated on use, revoke, expiry, owner socket close, or
+   explicit disconnect. Expired/used/max-attempts/invalid QR links show a clear
+   error and leave manual entry/regenerate available.
 
 ### Connection status and reconnect
 
 - A paired session is required before text, files, or signaling can be sent.
   There is no ID-based interaction and no cookie-based auto-pairing.
-- Click **Disconnect** (or close/reload a tab) to unpair. The server clears both
-  parties' authorization, pending/old codes, and in-flight relay transfers; the
-  frontend closes old RTC connections/data channels and clears partial transfers.
-- To reconnect, generate a new one-time code. Reusing an old/consumed/expired
-  code is rejected; old session messages are rejected even after a new session
-  is established.
+- Connected state shows **no expiry countdown**: an established session never
+  expires by time (T1/T4 do not touch it).
+- **Disconnect** (explicit UI/protocol unpair) revokes immediately with no
+  grace: both sides' authorization, pending/old codes, resume tokens, and
+  in-flight relay transfers are cleared; the frontend closes old RTC
+  connections/data channels and clears partial transfers to visible `Error`.
+- A **transient** socket close (network loss, tab close/reload) is different:
+  the remaining peer is notified that the peer is offline and the session stays
+  waiting with no grace timer. When the last peer disconnects, T3 grace starts
+  (`DISCONNECT_GRACE_SECONDS`). During waiting/grace no messages are forwarded
+  and old-session messages are rejected. A disconnected peer auto-resumes with
+  its one-time resume token (in `sessionStorage`) while grace is active (or
+  while the other peer stays connected); tokens rotate on success, and
+  invalid/replayed/expired tokens are rejected. Without a token (old client or
+  cleared storage) the user simply pairs again with a new code/QR. After grace
+  expires, session/transfers/tokens are cleaned and a new pairing is required.
+- UI: waiting/reconnecting shows peer-offline or reconnect status plus the
+  configured grace window; explicit Disconnect remains available immediately.
+- Reusing an old/consumed/expired code is rejected; old session messages are
+  rejected even after a new session is established.
 
 ### Local network / trusted LAN discovery (explicit opt-in only)
 
@@ -220,24 +267,30 @@ LAN, the server restores device-list broadcasts and `lan-connect`:
   sender ownership, and session membership for every meta/chunk/end/cancel event.
 
 Both `/signal` and `/ws` begin with `hello` (protocol 2, `publicMode`,
-`discoveryEnabled`, pairing TTL/attempt config). No peer/connection metadata is
-sent before pairing. After `register`, `register-ack`/`registered` returns only
-the connection's own display name and own server-random opaque `deviceId`;
-client-supplied `deviceId` values are ignored (no probe/conflict oracle and no
-pre-registration squatting). A connection can register only once
-(`ALREADY_REGISTERED`); mid-session re-registration cannot change identity.
+`discoveryEnabled`, pairing TTL/attempt config, `disconnectGraceMs`). No
+peer/connection metadata is sent before pairing. After `register`,
+`register-ack`/`registered` returns only the connection's own display name and
+own server-random opaque `deviceId`; client-supplied `deviceId` values are
+ignored (no probe/conflict oracle and no pre-registration squatting). A
+connection can register only once (`ALREADY_REGISTERED`); mid-session
+re-registration cannot change identity.
 
 - Common: `register`, `generate-short-code`, `verify-short-code`,
-  `revoke-short-code`, `lan-connect` (explicit LAN only), `peer-disconnect`,
-  `heartbeat`.
+  `revoke-short-code`, `resume-session`, `lan-connect` (explicit LAN only),
+  `peer-disconnect`, `heartbeat`.
+- Pairing/resume results: `pair-established`/`short-code-verified` each carry
+  only that peer's own `resumeToken`; `pair-resumed` carries the rotated token,
+  restored server-issued `deviceId`, and `peerConnected`; `peer-resumed` tells
+  the other attached peer that its peer reattached.
 - P2P (`/signal`): `offer`, `answer`, `ice-candidate`, `discover` (empty in
   public mode); all forwarded messages require matching `sessionId`, server-side
   `from`/`to`, and reject forged payloads with `FORBIDDEN_*`/`NOT_PAIRED`.
 - Relay (`/ws`): `clients` (empty in public mode), `text`, `file-meta`,
   `file-chunk`, `file-end`, `file-cancel`; all require the paired session,
   matching peer/session, and server-authoritative transfer ownership.
-- `disconnect`, socket close, and reconnect clear both sides' sessions, active
-  codes, and in-flight transfers.
+- Explicit `peer-disconnect` revokes immediately (no grace); socket close is a
+  transient disconnect that retains the session waiting/grace with hashed
+  one-time resume tokens. Grace expiry cleans session/transfers/tokens.
 
 See `specs/001-webrtc-file-share/contracts/signaling-api.md` for the v2 contract
 and error codes.
@@ -266,14 +319,30 @@ and error codes.
   require both connections to be paired to the same live session; payload
   `from`/`to`/`sessionId` must match server-known values. The server rewrites
   forwarded `from`/`to` from the authenticated sockets.
-- **Cleanup**: `peer-disconnect`, socket close, and frontend transport failure
-  clear both session bindings, active codes, relay transfer maps, and close old
-  RTC/channels/text/file state. In-progress incoming and outgoing transfers are
-  transitioned to a visible `Error` state: P2P may show `File channel closed`
+- **Cleanup**: explicit `peer-disconnect` clears both session bindings, active
+  codes, resume tokens, and relay transfer maps immediately; socket close
+  detaches the peer, keeps a waiting/grace session, and starts T3 grace only
+  when both peers are disconnected; grace expiry (or grace=0) cleans
+  session/transfers/tokens. On either disconnect path the frontend closes old
+  RTC/channels/text/file state and transitions in-progress incoming/outgoing
+  transfers to a visible `Error` state: P2P may show `File channel closed`
   (channel closed during send/drain) or `Connection closed` (transfer teardown)
   depending on which error surfaces first mid-send, while Relay shows
   `Session closed`. No item remains `transferring`/percentage after disconnect
   or mode switch.
+- **Resume tokens**: 32 random bytes (43-char base64url) issued per peer after
+  short-code/QR (and trusted-LAN) pairing; only SHA-256 hashes stored
+  server-side; one-time rotation on each successful resume; invalidated on
+  explicit unpair, grace expiry, and old sessions; never logged or placed in
+  URLs/analytics; client keeps them in memory/`sessionStorage` only. Replay,
+  wrong-endpoint, malformed, and already-attached presentations are rejected
+  without leaking session/peer metadata (`RESUME_TOKEN_INVALID`,
+  `RESUME_EXPIRED`, `RESUME_ALREADY_ATTACHED`).
+- **QR pairing**: payload is `<origin>/#pair=<CODE>` (fragment, not query);
+  QR is generated locally by the bundled `qrcode-generator` (no external
+  network call); short codes stay hashed/single-use/TTL/attempt-limited and are
+  never logged. After registration the page auto-submits and removes the
+  fragment via `history.replaceState`.
 - **No IP/proxy dependency**: no `remoteAddress`, `X-Forwarded-*`, or proxy
   header is used for auth or rate limits.
 - **No code logging**: server and client log only message/event types, never
@@ -306,10 +375,15 @@ a local temp file for the no-code-log check.
      `ice-candidate`/`peer-disconnect`/`text`/`file-*` with guessed IDs/session
      and `lan-connect`; confirm `NOT_PAIRED`/`DISCOVERY_DISABLED` and no data
      forwarded to A/B.
-2. **One-time code controls**
+2. **One-time code / QR controls**
    - On B generate a code; confirm `XXXXXX-YY`, server TTL shown in UI
-     (e.g. `Expires in: 120s`), and the code does not appear in server or browser
-     console logs.
+     (e.g. `Expires in: 120s`), locally generated QR (no external network
+     request), manual code/copy/revoke controls, and that neither code nor
+     resume token appears in server or browser console logs or URLs.
+   - Open `<origin>/#pair=<CODE>` on A (simulating a camera scan); confirm it
+     auto-submits after registration, connects, and removes the fragment; test
+     expired/used/invalid/max-attempts links show clear errors and manual entry/
+     regenerate still works.
    - From C submit wrong codes repeatedly; confirm attempt limit
      (`MAX_ATTEMPTS_REACHED`).
    - Expire a code (use isolated test server `PAIRING_CODE_TTL_SECONDS=1` and
@@ -344,15 +418,24 @@ a local temp file for the no-code-log check.
      confirm `NOT_PAIRED`/`TRANSFER_NOT_FOUND`.
 5. **Disconnect/reconnect cleanup**
    - Click Disconnect on A in P2P and Relay mode; confirm both sides show
-     Disconnected, old RTC peer connections/data channels report closed, old
-     codes are consumed/invalid, and partial transfers disappear/fail visibly.
-     Partial in-progress transfers on both sides must switch to `Error` (P2P
-     text can be `File channel closed` or `Connection closed` depending on the
-     mid-send race; Relay is `Session closed`) and no item may remain at a
-     transferring percentage after disconnect.
+     Disconnected immediately (no waiting/grace), old RTC peer connections/data
+     channels report closed, old codes are consumed/invalid, resume tokens are
+     cleared, and partial transfers disappear/fail visibly. Partial in-progress
+     transfers on both sides must switch to `Error` (P2P text can be
+     `File channel closed` or `Connection closed` depending on the mid-send
+     race; Relay is `Session closed`) and no item may remain at a transferring
+     percentage after disconnect.
    - Reconnect with a fresh code; confirm the old session is rejected
      (`NOT_PAIRED` or `FORBIDDEN_SESSION`), new text/file transfer works, and the
      old RTC was closed before the new one opened.
+   - Transient disconnect test (short `DISCONNECT_GRACE_SECONDS`, e.g. 5 s):
+     close/reload one tab; confirm the remaining side shows waiting (no grace
+     timer while it stays connected), waits past grace without expiring, and
+     the closed side resumes with its stored token (rotated; old token replay
+     rejected). Then disconnect both; reconnect within grace succeeds, and after
+     grace expires old tokens/sessions are rejected and state is cleaned. With
+     `DISCONNECT_GRACE_SECONDS=0`, both-disconnected cleanup is immediate while
+     one-peer waiting can still resume.
 6. **Trusted LAN discovery (explicit opt-in only)**
    - On a separate isolated server set `PUBLIC_MODE=false
      TRUSTED_LAN_DISCOVERY=true`; confirm lists/broadcasts appear only on that
@@ -386,8 +469,8 @@ a local temp file for the no-code-log check.
 fastshare/
 ├── server/index.js                 # HTTP static + /signal + relay WS, pairing/session auth
 ├── src/
-│   ├── App.tsx                     # Mode switch, pairing UI, transfer list, shared text
-│   ├── components/                 # DeviceList, FileSelector, PairingPanel, etc.
+│   ├── App.tsx                     # Mode switch, pairing/QR URL flow, waiting UI, transfers, shared text
+│   ├── components/                 # DeviceList, FileSelector, PairingPanel, QrCode, etc.
 │   ├── hooks/
 │   │   ├── useP2P.ts               # P2P signaling/pairing/RTC cleanup
 │   │   └── useWebSocket.ts         # Relay pairing/session/transfers
@@ -431,6 +514,11 @@ with the bundled SHA-256 fallback.
   access control remains required for remote deployments.
 - WebRTC connectivity still depends on the network's ICE/STUN path; no TURN
   infrastructure is added here.
+- Known limitation: outer-proxy authentication logout does not re-check or
+  close an already-established WebSocket; the connection remains until explicit
+  Disconnect/Unpair, socket close/network loss, server stop, or explicit
+  revocation. This is accepted for Phase 1 (no mid-session TTL / no auth
+  recheck) and will be revisited with Phase 2 header identity.
 - Known limitation: WebSocket upgrades do not enforce an Origin allowlist
   (including trusted-LAN discovery mode); browser cross-origin protections plus
   unguessable one-time codes/session auth and outer reverse-proxy
@@ -467,4 +555,9 @@ Third-party template files listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICE
 - Short code errors: `SHORT_CODE_INVALID` (wrong/revoked/unknown),
   `SHORT_CODE_EXPIRED` (TTL passed), `SHORT_CODE_USED` (replay/concurrent loser),
   `MAX_ATTEMPTS_REACHED` (attempt limit), `CANNOT_PAIR_SELF`.
+- Resume errors: `RESUME_TOKEN_INVALID` (malformed/unknown/replayed/
+  wrong-endpoint/cleaned token), `RESUME_EXPIRED` (grace elapsed; session
+  cleaned), `RESUME_ALREADY_ATTACHED` (valid token presented while its slot is
+  already attached; not consumed). Pair again with a new code/QR after invalid
+  or expired resume.
 - For connection diagnostics and proxy notes, see `CONNECTION_DIAGNOSIS.md`.
