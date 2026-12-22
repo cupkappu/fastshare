@@ -1,7 +1,7 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { wsClient } from '../services/wsClient';
 import { fileTransferService } from '../services/fileTransfer';
-import { Client, PairedPeer, PairEstablishedPayload, PairingConfig, ServerHelloPayload } from '../types';
+import { Client, IdentityInfo, PairedPeer, PairEstablishedPayload, PairingConfig, ServerHelloPayload } from '../types';
 import { formatPairingError } from '../utils/pairingErrors';
 
 const RESUME_TOKEN_STORAGE_KEY = 'fastshare-relay-resume-token';
@@ -12,6 +12,8 @@ interface ServerConfigState {
   discoveryEnabled: boolean;
   pairing: PairingConfig;
   disconnectGraceMs: number;
+  identity: IdentityInfo;
+  accountDiscoveryEnabled: boolean;
 }
 
 const DEFAULT_PAIRING: PairingConfig = {
@@ -19,11 +21,19 @@ const DEFAULT_PAIRING: PairingConfig = {
   maxAttempts: 5,
 };
 
+const DEFAULT_IDENTITY: IdentityInfo = {
+  mode: 'off',
+  authenticated: false,
+  account: null,
+};
+
 const DEFAULT_SERVER_CONFIG: ServerConfigState = {
   publicMode: true,
   discoveryEnabled: false,
   pairing: DEFAULT_PAIRING,
   disconnectGraceMs: DEFAULT_DISCONNECT_GRACE_MS,
+  identity: DEFAULT_IDENTITY,
+  accountDiscoveryEnabled: false,
 };
 
 export interface UseWebSocketReturn {
@@ -42,6 +52,9 @@ export interface UseWebSocketReturn {
   discoveryEnabled: boolean;
   pairingConfig: PairingConfig;
   disconnectGraceMs: number;
+  identity: IdentityInfo;
+  accountDiscoveryEnabled: boolean;
+  devicesLoading: boolean;
   refreshClients: () => void;
   pairWithDiscovered: (clientId: string) => Promise<void>;
   connectWithCode: (shortCode: string) => Promise<void>;
@@ -70,6 +83,7 @@ export function useWebSocket(): UseWebSocketReturn {
   const [shortCode, setShortCode] = useState<string | null>(null);
   const [shortCodeExpiry, setShortCodeExpiry] = useState<number | null>(null);
   const [serverConfig, setServerConfig] = useState<ServerConfigState>(DEFAULT_SERVER_CONFIG);
+  const [devicesLoading, setDevicesLoading] = useState(false);
 
   const sessionRef = useRef<{ sessionId: string; peer: PairedPeer } | null>(null);
   const codeRef = useRef<string | null>(null);
@@ -172,6 +186,21 @@ export function useWebSocket(): UseWebSocketReturn {
     if (!raw) {
       return;
     }
+    const previous = serverConfigRef.current;
+    const nextIdentity: IdentityInfo = raw.identity
+      ? {
+          mode: typeof raw.identity.mode === 'string' ? raw.identity.mode : 'off',
+          authenticated: raw.identity.authenticated === true,
+          account:
+            typeof raw.identity.account === 'string' ? raw.identity.account : null,
+        }
+      : previous.identity;
+    const nextAccountDiscoveryEnabled =
+      typeof raw.accountDiscoveryEnabled === 'boolean'
+        ? raw.accountDiscoveryEnabled
+        : raw.identity
+          ? raw.identity.authenticated === true
+          : previous.accountDiscoveryEnabled;
     const next: ServerConfigState = {
       publicMode: typeof raw.publicMode === 'boolean' ? raw.publicMode : true,
       discoveryEnabled: raw.discoveryEnabled === true,
@@ -190,6 +219,8 @@ export function useWebSocket(): UseWebSocketReturn {
         typeof raw.disconnectGraceMs === 'number'
           ? raw.disconnectGraceMs
           : DEFAULT_DISCONNECT_GRACE_MS,
+      identity: nextIdentity,
+      accountDiscoveryEnabled: nextAccountDiscoveryEnabled,
     };
     serverConfigRef.current = next;
     setServerConfig(next);
@@ -218,6 +249,8 @@ export function useWebSocket(): UseWebSocketReturn {
             deviceId?: string;
             discoveryEnabled?: boolean;
             disconnectGraceMs?: number;
+            identity?: IdentityInfo;
+            accountDiscoveryEnabled?: boolean;
           };
           setRegistered(true);
           if (typeof payload?.deviceId === 'string') {
@@ -227,18 +260,32 @@ export function useWebSocket(): UseWebSocketReturn {
           if (typeof payload?.name === 'string') {
             setOwnName(payload.name);
           }
-          if (typeof payload?.disconnectGraceMs === 'number') {
+          if (
+            typeof payload?.disconnectGraceMs === 'number' ||
+            payload?.identity ||
+            typeof payload?.accountDiscoveryEnabled === 'boolean'
+          ) {
             applyServerConfig({
               publicMode: serverConfigRef.current.publicMode,
               discoveryEnabled: serverConfigRef.current.discoveryEnabled,
               pairing: serverConfigRef.current.pairing,
-              disconnectGraceMs: payload.disconnectGraceMs,
+              disconnectGraceMs:
+                typeof payload?.disconnectGraceMs === 'number'
+                  ? payload.disconnectGraceMs
+                  : serverConfigRef.current.disconnectGraceMs,
+              identity: payload?.identity,
+              accountDiscoveryEnabled: payload?.accountDiscoveryEnabled,
             });
           }
-          if (payload?.discoveryEnabled || serverConfigRef.current.discoveryEnabled) {
+          const config = serverConfigRef.current;
+          if (config.discoveryEnabled || config.accountDiscoveryEnabled) {
+            if (config.accountDiscoveryEnabled) {
+              setDevicesLoading(true);
+            }
             wsClient.getClients();
           } else {
             setClients([]);
+            setDevicesLoading(false);
           }
           const token = tokenRef.current;
           if (token && !resumePendingRef.current) {
@@ -250,6 +297,7 @@ export function useWebSocket(): UseWebSocketReturn {
         case 'client-list': {
           const payload = message.payload as { clients?: Client[] };
           setClients(Array.isArray(payload.clients) ? payload.clients : []);
+          setDevicesLoading(false);
           break;
         }
         case 'short-code-generated': {
@@ -401,6 +449,7 @@ export function useWebSocket(): UseWebSocketReturn {
         setConnected(false);
         setRegistered(false);
         setClients([]);
+        setDevicesLoading(false);
         setOwnName(null);
         if (sessionRef.current) {
           // Keep the session/token so the next connection can resume within
@@ -483,11 +532,14 @@ export function useWebSocket(): UseWebSocketReturn {
   const pairWithDiscovered = useCallback(
     async (clientId: string) => {
       try {
-        if (!serverConfigRef.current.discoveryEnabled) {
+        const config = serverConfigRef.current;
+        if (!config.accountDiscoveryEnabled && !config.discoveryEnabled) {
           throw new Error('Discovery is disabled; pair with a one-time code');
         }
         setError(null);
-        const result = await wsClient.lanConnect(clientId);
+        const result = config.accountDiscoveryEnabled
+          ? await wsClient.accountConnect(clientId)
+          : await wsClient.lanConnect(clientId);
         establishPair(result);
       } catch (err) {
         setError(formatPairingError(err, 'Pairing failed'));
@@ -534,6 +586,9 @@ export function useWebSocket(): UseWebSocketReturn {
     discoveryEnabled: serverConfig.discoveryEnabled,
     pairingConfig: serverConfig.pairing,
     disconnectGraceMs: serverConfig.disconnectGraceMs,
+    identity: serverConfig.identity,
+    accountDiscoveryEnabled: serverConfig.accountDiscoveryEnabled,
+    devicesLoading,
     refreshClients,
     pairWithDiscovered,
     connectWithCode,

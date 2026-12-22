@@ -12,6 +12,10 @@ const PAIRING_ERROR_MESSAGES: Record<string, string> = {
   RESUME_TOKEN_INVALID:
     'Reconnect grace expired or session ended. Pair again with a new code or QR.',
   RESUME_ALREADY_ATTACHED: 'Session is already active on another connection.',
+  IDENTITY_REQUIRED:
+    'Same-account connection requires trusted proxy identity. Use a one-time code or QR instead.',
+  ACCOUNT_LIMIT_REACHED: 'Too many devices or sessions for this account. Disconnect another device first.',
+  RATE_LIMITED: 'Too many device-list requests. Wait a moment and try again.',
 };
 
 export function formatPairingError(error: unknown, fallback = 'Pairing failed'): string {

@@ -757,6 +757,12 @@ body {
   color: #7a4f01;
 }
 
+.mode-notice--account {
+  border-color: #b7e1c1;
+  background: #f1faf4;
+  color: #1b5e20;
+}
+
 .pairing-hint {
   font-size: 12px;
   color: #666;

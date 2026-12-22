@@ -5,6 +5,64 @@
 **PR**: https://github.com/cupkappu/fastshare/pull/3 (draft, open; commits `bf6367a` + `f9783c5` + `745c77b` + `367890364d` + `4e39138` + `4d968ddb797c9e4dda0f81bed02cce622c1e9792` + this report-evidence commit as current head)
 **Deployment**: none. Not merged. Not deployed. No production systems, real domains, or other devices were touched; all tests used isolated loopback servers, temporary local TLS certs, browser profiles, and synthetic data.
 
+## Phase 2 (2026-12-22): same-account header identity, discovery, click-to-connect
+
+**Branch**: `feat/phase2-header-account` (based on `main` at `60abd77`, Phase 1 merge)
+**PR**: pending (draft PR opened after local verification; update with URL/head before final handoff)
+**Deployment**: none. Not merged. Not deployed. No production/Caddy/real-domain/secret changes; ops owns the staged Caddy share-site change and applies it only after review/deploy. All verification used isolated loopback backends, local header-injecting proxies, synthetic data, and local browser contexts.
+**Scope**: Phase 2 only on top of Phase 1. Phase 1 TTL/grace/resume/QR, public-mode isolation, server-generated IDs, per-message session authorization, and trusted-LAN behavior remain intact. No in-app camera scanning; no auth-logout WS recheck (known limitation retained).
+
+### Decisions implemented
+
+1. **Env contract**: `IDENTITY_MODE=header` (default off/unset; invalid values fail startup) and `PROXY_TOKEN` (shared secret, >=32 chars, no whitespace). When `IDENTITY_MODE=header` and `PROXY_TOKEN` is missing/empty/short/contains whitespace/control chars, startup fails with a clear error that never contains the token. When off/unset, all identity headers are ignored and behavior is Phase 1 identical. Compose defaults stay `IDENTITY_MODE=off` with `PROXY_TOKEN` placeholder; `.env.example` documents both (no real token committed).
+   Header mode cannot be combined with `TRUSTED_LAN_DISCOVERY=true` (fail-closed startup conflict), so anonymous header-mode connections always see empty lists and never receive LAN account/device lists.
+2. **Trust check (fail-closed)**: identity is resolved only at the WebSocket HTTP upgrade handshake (`/signal`, `/ws`, `/`) and only when `IDENTITY_MODE=header`; exactly one `X-FastShare-Proxy-Token` header must match `PROXY_TOKEN` using constant-time SHA-256 digest comparison, and exactly one `Remote-User` header must match `^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$` (exact/case-sensitive, no duplicate/multi-value/ambiguous/whitespace/control headers). Missing/invalid/duplicate => anonymous (no device list, no account group, no `account-connect`; code/QR still allowed); never falls back to client `Remote-User`, source IP, `X-Forwarded-*`, or `Cf-*`. Token and `Remote-User`/account values are never logged (only internal connection ID + `authenticated` boolean).
+3. **Same-account discovery/broadcast**: authenticated connections are grouped by exact account per endpoint; server-generated `peer-...` device IDs and display names only; `device-list`/`client-list` return online registered same-account connections excluding self (`scope: "account"`, `accountDiscoveryEnabled: true`; no IP/address fields); presence updates are broadcast only to same-account connections, coalesced/throttled (~200 ms), and cleaned on disconnect. Anonymous/untrusted connections see empty lists exactly like public mode (no proactive list messages). Per-account caps per endpoint: 8 online devices and 8 active sessions (optional env tuning clamped 1–64); account discovery requests limited to 10/second/connection (`RATE_LIMITED`).
+4. **Click-to-connect (plan A)**: new `account-connect` message requires trusted account identity + registered/unpaired same-account target on the same endpoint; cross-account/busy/self/unknown targets return `PAIRING_UNAVAILABLE` without leaking existence; anonymous/untrusted returns `IDENTITY_REQUIRED`. Creates a normal server-bound session (`reason: "account"`) and sends `pair-established` to both with distinct rotating resume tokens; per-message session auth (`sessionId`/`from`/`to`, forged rejection, disconnect cleanup) unchanged. No automatic pairing; explicit Disconnect/Unpair revokes immediately (no grace) and never auto-reconnects.
+5. **Protocol/UI**: `hello` and `register-ack`/`registered` include `identity: { mode, authenticated, account }` and ack includes `accountDiscoveryEnabled`; no unauthenticated leaks. UI adds same-account device lists with empty/loading states, self excluded, click-to-connect in Relay and P2P, signed-in account notice, and anonymous/untrusted code/QR fallback notice; existing manual/short-code/QR/LAN flows preserved; Phase 1 UI/behavior intact when mode off.
+6. **Phase 1 coherence**: code TTL/T2/T3/T4 semantics unchanged; resume tokens remain proof for both anonymous and header-authenticated sessions inside grace/waiting (headers not required for token resume; missing-header reconnect is anonymous with empty lists but can still resume its token). A fresh authenticated connection without a token uses click-to-connect or code/QR. Explicit unpair invalidates tokens immediately.
+7. **Docs/config**: updated `.env.example`, `docker-compose.yml`, `docker-compose.dev.yml`, `docker-compose.test-p2p.yml`, `README.md`, `SECURITY_REPORT.md`, `specs/001-webrtc-file-share/contracts/signaling-api.md` (v2.5), `specs/001-webrtc-file-share/spec.md`.
+
+### Security analysis / threat matrix
+
+- **Spoofed `Remote-User` via public URL**: Caddy ops plan strips client `Remote-*`/`Cookie`/`Authorization`/`X-FastShare-Proxy-Token` before injecting; FastShare additionally requires the shared token matching `PROXY_TOKEN`, so a spoofed `Remote-User` alone (or wrong/missing/short token) is anonymous. Tests exercise missing/wrong/short token, missing/empty/malformed/too-long/non-ASCII/multi-value/duplicate `Remote-User`, duplicate token, and spoofed `X-Forwarded-*`/`Cf-*`; all anonymous.
+- **Direct backend access**: token requirement defeats `Remote-User` spoofing from local processes/containers reaching `127.0.0.1:8459`; no source-IP trust. Tests connect directly without token and confirm anonymous/fail-closed.
+- **Mode off**: all identity headers ignored even with valid-looking token/user (Phase 1 behavior); tests cover `/signal` and `/ws` plus `account-connect` -> `IDENTITY_REQUIRED`.
+- **Cross-account isolation**: exact account (case-sensitive) scoping in list generation, broadcast loops, target lookup, and session caps; tests use distinct test accounts and verify no device IDs/names/list messages leak across accounts or to anonymous sockets; cross-account `account-connect` -> `PAIRING_UNAVAILABLE`.
+- **WS handshake identity**: identity captured once from upgrade headers; missing header on later handshake => anonymous and fallback code/QR; headers are never trusted from message payloads; token resume works as documented.
+- **Click-to-connect auth**: session still server-bound, per-message forged `sessionId`/`from`/`to` rejected (`FORBIDDEN_*`/`NOT_PAIRED`), old session rejected after unpair; explicit unpair revokes tokens immediately (replay -> `RESUME_TOKEN_INVALID`) and no auto-reconnect was observed.
+- **Caps/rate limits/cleanup**: device cap enforces `ACCOUNT_LIMIT_REACHED` and frees capacity on disconnect; session cap blocks `account-connect` (`ACCOUNT_LIMIT_REACHED`) and other session creation (`PAIRING_UNAVAILABLE`) and frees on unpair; discovery requests beyond 10/s -> `RATE_LIMITED`; disconnect removes device from lists and broadcasts updated list; presence broadcasts throttled.
+- **Logging/secrets**: server logs never contain `PROXY_TOKEN`, `Remote-User`/account strings, short codes, or resume tokens (asserted across protocol/browser test logs); startup config errors never echo the token; tests/browser logs don't leak account/token; synthetic tokens only in tests.
+- **Origin/CORS**: unchanged; server still relies on outer proxy/Origin checks (no new CORS/origin assumptions). No auth-logout WS recheck added (known limitation).
+
+### Verification
+
+- Local full Playwright suite (CI-style env, workers=1, retries=0): pending final run (see cleanup checklist for final numbers).
+- New tests: `tests/e2e/phase2-header-identity.spec.ts` (7 protocol/security tests) and `tests/e2e/phase2-header-browser.spec.ts` (2 browser tests through local header-injecting reverse proxies) — pending final aggregate record.
+- Type-check/build, compose config, smoke script, and remote GitHub Actions CI: pending final record.
+
+### Deployment / ops notes (not performed)
+
+1. FastShare image + env first: set `IDENTITY_MODE=header` and `PROXY_TOKEN` (>=32 chars, generated/stored only in runtime env; never logs/committed); deploy image. Default compose remains `IDENTITY_MODE=off` unless explicitly enabled.
+2. Verify directly (no proxy headers/token) that connections are anonymous/fail-closed: hello shows `identity.mode=header, authenticated=false`, lists empty, `account-connect` -> `IDENTITY_REQUIRED`, short-code/QR still works.
+3. Then ops applies the staged Caddy share-site change via graceful admin API reload (no restart): strip client `Remote-*`/`Cookie`/`Authorization`/`X-FastShare-Proxy-Token`, forward exact `Remote-User` (currently `cup` only) and inject `X-FastShare-Proxy-Token` on all paths incl `/ws` and `/signal`; verify spoofed `Remote-User` via public URL is still anonymous, WS handshakes carry headers, Origin checks unchanged.
+4. Rollback: revert FastShare env/image or Caddy share-site block independently; mode off restores Phase 1 behavior.
+
+### Limitations (Phase 2)
+
+- Proxy logout does not re-check/close established WS (Phase 1 known limitation retained); no mid-session TTL/auth recheck.
+- Header identity relies on the proxy stripping/injecting headers correctly and on protecting `PROXY_TOKEN`; direct backend token leaks would compromise identity (not session auth).
+- Token resume works across missing-header reconnects (anonymous) by Phase 1 design; account lists remain hidden from that anonymous socket. Fresh header-authenticated connection without token must click-to-connect or use code/QR.
+- Same-account discovery is opt-in and exact-account scoped per endpoint; no auto pairing/reconnect; caps default 8 devices/8 sessions per account per endpoint; state remains in-memory/single-process.
+- No in-app camera scanner (Phase 1 limitation); trusted-LAN Origin limitation unchanged.
+
+### Cleanup checklist (Phase 2)
+
+- [ ] Local test backends/proxies stopped; temporary logs/artifacts cleaned; no production/Caddy/secrets touched.
+- [ ] Type-check/build/smoke/compose config + full Playwright suite + CI recorded green.
+- [ ] PR opened (not merged/deployed), head/PR URL recorded here and in final report.
+- [ ] No token/account/code/resume-token leaks in logs or repo.
+
 ## Phase 1 (2026-12-22): TTL semantics, reconnect grace, resume tokens, QR pairing
 
 **Branch**: `feat/phase1-ttl-qr` (based on `main` at `d3b6643`)

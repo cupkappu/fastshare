@@ -12,6 +12,8 @@
 #      compose publishes 8459 on all interfaces deliberately for the isolated
 #      trusted-LAN lab flow; do not expose it publicly (production uses the
 #      loopback-bound docker-compose.yml behind Caddy/Authelia).
+# Identity headers remain ignored by default (IDENTITY_MODE=off); do not enable
+# IDENTITY_MODE=header on this all-interface lab compose without a trusted proxy.
 
 services:
   fastshare-server:
@@ -29,6 +31,8 @@ services:
       - DISCONNECT_GRACE_SECONDS=${DISCONNECT_GRACE_SECONDS:-300}
       - RELAY_TRANSFER_IDLE_TTL_SECONDS=${RELAY_TRANSFER_IDLE_TTL_SECONDS:-300}
       - TRANSFER_PRUNE_INTERVAL_MS=${TRANSFER_PRUNE_INTERVAL_MS:-2000}
+      - IDENTITY_MODE=${IDENTITY_MODE:-off}
+      - PROXY_TOKEN=${PROXY_TOKEN:-}
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8459/"]
       interval: 10s
