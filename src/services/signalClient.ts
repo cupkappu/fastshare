@@ -185,6 +185,14 @@ class SignalClient {
     return this.request('revoke-short-code', payload, 'short-code-revoked').then(() => undefined);
   }
 
+  resumeSession(resumeToken: string) {
+    this.send({ type: 'resume-session', payload: { resumeToken } });
+  }
+
+  setDeviceId(deviceId: string) {
+    this.deviceId = deviceId;
+  }
+
   lanConnect(to: string): Promise<PairEstablishedPayload> {
     return this.request('lan-connect', { to }, 'pair-established');
   }
@@ -216,6 +224,18 @@ class SignalClient {
   sendPeerDisconnect(sessionId: string, to: string, reason = 'local-disconnect') {
     this.send({
       type: 'peer-disconnect',
+      payload: {
+        sessionId,
+        from: this.deviceId,
+        to,
+        reason,
+      },
+    });
+  }
+
+  sendTransportLost(sessionId: string, to: string, reason = 'transport-disconnected') {
+    this.send({
+      type: 'transport-lost',
       payload: {
         sessionId,
         from: this.deviceId,

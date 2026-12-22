@@ -8,6 +8,10 @@ import {
   PairingConfig,
   ServerHelloPayload,
 } from '../types';
+import { formatPairingError } from '../utils/pairingErrors';
+
+const RESUME_TOKEN_STORAGE_KEY = 'fastshare-p2p-resume-token';
+const DEFAULT_DISCONNECT_GRACE_MS = 300000;
 
 export interface P2PDevice {
   deviceId: string;
@@ -19,12 +23,14 @@ export interface P2PDevice {
 interface ActiveSession {
   sessionId: string;
   peer: P2PDevice;
+  role: string;
 }
 
 interface ServerConfigState {
   publicMode: boolean;
   discoveryEnabled: boolean;
   pairing: PairingConfig;
+  disconnectGraceMs: number;
 }
 
 const DEFAULT_PAIRING: PairingConfig = {
@@ -36,10 +42,27 @@ const DEFAULT_SERVER_CONFIG: ServerConfigState = {
   publicMode: true,
   discoveryEnabled: false,
   pairing: DEFAULT_PAIRING,
+  disconnectGraceMs: DEFAULT_DISCONNECT_GRACE_MS,
 };
+
+function isOffererRole(role: string): boolean {
+  return role === 'verifier' || role === 'initiator';
+}
+
+function readStoredResumeToken(): string | null {
+  try {
+    return window.sessionStorage.getItem(RESUME_TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
 
 export interface UseP2PReturn {
   isConnected: boolean;
+  hasSession: boolean;
+  socketConnected: boolean;
+  registered: boolean;
+  peerOnline: boolean;
   remoteDevice: P2PDevice | null;
   discoveredDevices: P2PDevice[];
   shortCode: string | null;
@@ -49,6 +72,7 @@ export interface UseP2PReturn {
   publicMode: boolean;
   discoveryEnabled: boolean;
   pairingConfig: PairingConfig;
+  disconnectGraceMs: number;
   connect: (deviceId: string) => Promise<void>;
   connectWithCode: (shortCode: string) => Promise<void>;
   disconnect: () => void;
@@ -62,6 +86,10 @@ export interface UseP2PReturn {
 export function useP2P(): UseP2PReturn {
   const [isConnected, setIsConnected] = useState(false);
   const [isConnecting, setIsConnecting] = useState(false);
+  const [hasSession, setHasSession] = useState(false);
+  const [socketConnected, setSocketConnected] = useState(false);
+  const [registered, setRegistered] = useState(false);
+  const [peerOnline, setPeerOnline] = useState(false);
   const [remoteDevice, setRemoteDevice] = useState<P2PDevice | null>(null);
   const [discoveredDevices, setDiscoveredDevices] = useState<P2PDevice[]>([]);
   const [shortCode, setShortCode] = useState<string | null>(null);
@@ -76,10 +104,27 @@ export function useP2P(): UseP2PReturn {
   const shortCodeRef = useRef<string | null>(null);
   const pendingIceCandidatesRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const serverConfigRef = useRef<ServerConfigState>(DEFAULT_SERVER_CONFIG);
+  const tokenRef = useRef<string | null>(readStoredResumeToken());
+  const resumePendingRef = useRef(false);
+  const resumeRetryTimerRef = useRef<number | null>(null);
+  const resumeRetryCountRef = useRef(0);
 
   useEffect(() => {
     discoveredDevicesRef.current = discoveredDevices;
   }, [discoveredDevices]);
+
+  const storeToken = useCallback((token: string | null) => {
+    tokenRef.current = token;
+    try {
+      if (token) {
+        window.sessionStorage.setItem(RESUME_TOKEN_STORAGE_KEY, token);
+      } else {
+        window.sessionStorage.removeItem(RESUME_TOKEN_STORAGE_KEY);
+      }
+    } catch {
+      // sessionStorage unavailable; token stays in memory only.
+    }
+  }, []);
 
   const closeTransport = useCallback(() => {
     const connection = connectionRef.current;
@@ -91,44 +136,104 @@ export function useP2P(): UseP2PReturn {
     p2pFileTransfer.close();
   }, []);
 
+  const clearResumeRetry = useCallback(() => {
+    if (resumeRetryTimerRef.current !== null) {
+      window.clearTimeout(resumeRetryTimerRef.current);
+      resumeRetryTimerRef.current = null;
+    }
+    resumeRetryCountRef.current = 0;
+  }, []);
+
+  const scheduleResumeRetry = useCallback(() => {
+    if (resumeRetryTimerRef.current !== null) {
+      return true;
+    }
+    if (resumeRetryCountRef.current >= 10) {
+      return false;
+    }
+    resumeRetryCountRef.current += 1;
+    resumeRetryTimerRef.current = window.setTimeout(() => {
+      resumeRetryTimerRef.current = null;
+      const token = tokenRef.current;
+      if (!token || !signalClient.isConnected()) {
+        return;
+      }
+      resumePendingRef.current = true;
+      signalClient.resumeSession(token);
+    }, 500);
+    return true;
+  }, []);
+
   const clearPairing = useCallback(() => {
+    clearResumeRetry();
     sessionRef.current = null;
     pendingIceCandidatesRef.current.clear();
     shortCodeRef.current = null;
     setShortCode(null);
     setShortCodeExpiry(null);
+    storeToken(null);
     closeTransport();
     setIsConnected(false);
     setIsConnecting(false);
+    setHasSession(false);
+    setPeerOnline(false);
     setRemoteDevice(null);
-  }, [closeTransport]);
+  }, [clearResumeRetry, closeTransport, storeToken]);
 
-  const establishPair = useCallback((payload: PairEstablishedPayload): ActiveSession => {
-    if (!payload?.sessionId || !payload.peer?.deviceId) {
-      throw new Error('Invalid pairing response');
-    }
-    const peer: P2PDevice = {
-      deviceId: payload.peer.deviceId,
-      displayName: payload.peer.displayName || 'Unknown Device',
-      status: 'online',
-      lastSeenAt: Date.now(),
-    };
-
-    const previous = sessionRef.current;
-    if (previous && previous.sessionId !== payload.sessionId) {
-      closeTransport();
-      setIsConnected(false);
-    }
+  const enterWaiting = useCallback(() => {
+    // Transient disconnect: keep the session identity and resume token, but
+    // tear down transport so partial transfers fail visibly as before.
     pendingIceCandidatesRef.current.clear();
-    shortCodeRef.current = null;
-    setShortCode(null);
-    setShortCodeExpiry(null);
-    const session: ActiveSession = { sessionId: payload.sessionId, peer };
-    sessionRef.current = session;
-    setRemoteDevice(peer);
-    setError(null);
-    return session;
+    closeTransport();
+    setIsConnected(false);
+    setIsConnecting(false);
+    setPeerOnline(false);
   }, [closeTransport]);
+
+  const establishPair = useCallback(
+    (payload: PairEstablishedPayload, peerConnected = true): ActiveSession => {
+      if (!payload?.sessionId || !payload.peer?.deviceId) {
+        throw new Error('Invalid pairing response');
+      }
+      const peer: P2PDevice = {
+        deviceId: payload.peer.deviceId,
+        displayName: payload.peer.displayName || 'Unknown Device',
+        status: peerConnected ? 'online' : 'offline',
+        lastSeenAt: Date.now(),
+      };
+
+      const previous = sessionRef.current;
+      if (previous && previous.sessionId !== payload.sessionId) {
+        closeTransport();
+        setIsConnected(false);
+      }
+      clearResumeRetry();
+      pendingIceCandidatesRef.current.clear();
+      shortCodeRef.current = null;
+      setShortCode(null);
+      setShortCodeExpiry(null);
+      if (typeof payload.resumeToken === 'string' && payload.resumeToken) {
+        storeToken(payload.resumeToken);
+      }
+      if (typeof payload.deviceId === 'string' && payload.deviceId) {
+        deviceIdRef.current = payload.deviceId;
+        localStorage.setItem('p2p-device-id', payload.deviceId);
+        signalClient.setDeviceId(payload.deviceId);
+      }
+      const session: ActiveSession = {
+        sessionId: payload.sessionId,
+        peer,
+        role: payload.role || 'generator',
+      };
+      sessionRef.current = session;
+      setHasSession(true);
+      setRemoteDevice(peer);
+      setPeerOnline(peerConnected);
+      setError(null);
+      return session;
+    },
+    [clearResumeRetry, closeTransport, storeToken]
+  );
 
   const createConnection = useCallback(
     (role: 'offerer' | 'answerer', session: ActiveSession): P2PConnection => {
@@ -141,31 +246,34 @@ export function useP2P(): UseP2PReturn {
           if (state === 'connected') {
             setIsConnected(true);
             setIsConnecting(false);
+            setPeerOnline(true);
             setError(null);
             return;
           }
           if (state === 'failed' || state === 'closed' || state === 'disconnected') {
+            // Transient P2P transport loss: clear RTC/channels and show waiting,
+            // but keep the session and resume token. Only explicit Disconnect/
+            // Unpair sends peer-disconnect (immediate revoke); here we notify the
+            // server to mark the session transport-waiting (T3 starts only when
+            // both WebSockets disconnect).
             const currentSession = sessionRef.current;
             connectionRef.current = null;
+            connection.close();
             p2pTextShare.close();
             p2pFileTransfer.close();
+            pendingIceCandidatesRef.current.clear();
             if (currentSession && currentSession.sessionId === session.sessionId) {
               if (signalClient.isConnected()) {
-                signalClient.sendPeerDisconnect(
+                signalClient.sendTransportLost(
                   currentSession.sessionId,
                   currentSession.peer.deviceId,
-                  'webrtc-closed'
+                  `webrtc-${state}`
                 );
               }
-              sessionRef.current = null;
-              pendingIceCandidatesRef.current.clear();
-              setRemoteDevice(null);
             }
             setIsConnected(false);
             setIsConnecting(false);
-            if (state === 'failed') {
-              setError('WebRTC connection failed');
-            }
+            setPeerOnline(false);
           }
         },
         onDataChannel: (_channel, label) => {
@@ -247,13 +355,13 @@ export function useP2P(): UseP2PReturn {
         signalClient.sendAnswer(session.sessionId, session.peer.deviceId, answer);
       } catch (err) {
         if (signalClient.isConnected()) {
-          signalClient.sendPeerDisconnect(session.sessionId, session.peer.deviceId, 'offer-failed');
+          signalClient.sendTransportLost(session.sessionId, session.peer.deviceId, 'offer-failed');
         }
-        clearPairing();
+        enterWaiting();
         setError(err instanceof Error ? err.message : 'Unknown error');
       }
     },
-    [clearPairing, createConnection]
+    [createConnection, enterWaiting]
   );
 
   const handleIncomingAnswer = useCallback(
@@ -325,10 +433,45 @@ export function useP2P(): UseP2PReturn {
             : DEFAULT_PAIRING.maxAttempts,
         verifyWindowMs: raw.pairing?.verifyWindowMs,
       },
+      disconnectGraceMs:
+        typeof raw.disconnectGraceMs === 'number'
+          ? raw.disconnectGraceMs
+          : DEFAULT_DISCONNECT_GRACE_MS,
     };
     serverConfigRef.current = next;
     setServerConfig(next);
   }, []);
+
+  const startConnectionWithSession = useCallback(
+    async (session: ActiveSession) => {
+      try {
+        setIsConnecting(true);
+        setError(null);
+        const existing = connectionRef.current;
+        if (existing) {
+          connectionRef.current = null;
+          existing.close();
+          p2pTextShare.close();
+          p2pFileTransfer.close();
+        }
+
+        const connection = createConnection('offerer', session);
+        connectionRef.current = connection;
+        const offer = await connection.createOffer();
+        if (connectionRef.current !== connection) {
+          return;
+        }
+        signalClient.sendOffer(session.sessionId, session.peer.deviceId, offer);
+      } catch (err) {
+        if (signalClient.isConnected()) {
+          signalClient.sendTransportLost(session.sessionId, session.peer.deviceId, 'offer-failed');
+        }
+        enterWaiting();
+        setError(err instanceof Error ? err.message : 'Connection failed');
+      }
+    },
+    [createConnection, enterWaiting]
+  );
 
   useEffect(() => {
     let active = true;
@@ -341,6 +484,8 @@ export function useP2P(): UseP2PReturn {
       }
       switch (message.type) {
         case 'hello':
+          clearResumeRetry();
+          resumePendingRef.current = false;
           applyServerConfig(message.payload as ServerHelloPayload);
           break;
         case 'register-ack': {
@@ -348,16 +493,22 @@ export function useP2P(): UseP2PReturn {
             deviceId?: string;
             discoveryEnabled?: boolean;
             pairing?: PairingConfig;
+            disconnectGraceMs?: number;
           };
+          setRegistered(true);
           if (typeof payload?.deviceId === 'string') {
             deviceIdRef.current = payload.deviceId;
             localStorage.setItem('p2p-device-id', payload.deviceId);
           }
-          if (payload?.pairing) {
+          if (payload?.pairing || typeof payload?.disconnectGraceMs === 'number') {
             applyServerConfig({
               publicMode: serverConfigRef.current.publicMode,
               discoveryEnabled: payload.discoveryEnabled === true,
-              pairing: payload.pairing,
+              pairing: payload.pairing || serverConfigRef.current.pairing,
+              disconnectGraceMs:
+                typeof payload.disconnectGraceMs === 'number'
+                  ? payload.disconnectGraceMs
+                  : serverConfigRef.current.disconnectGraceMs,
             });
           }
           if (payload?.discoveryEnabled) {
@@ -365,6 +516,11 @@ export function useP2P(): UseP2PReturn {
           } else {
             discoveredDevicesRef.current = [];
             setDiscoveredDevices([]);
+          }
+          const token = tokenRef.current;
+          if (token && !resumePendingRef.current) {
+            resumePendingRef.current = true;
+            signalClient.resumeSession(token);
           }
           break;
         }
@@ -402,6 +558,53 @@ export function useP2P(): UseP2PReturn {
           }
           break;
         }
+        case 'pair-resumed': {
+          const payload = message.payload as PairEstablishedPayload;
+          resumePendingRef.current = false;
+          if (typeof payload.disconnectGraceMs === 'number') {
+            applyServerConfig({
+              ...serverConfigRef.current,
+              disconnectGraceMs: payload.disconnectGraceMs,
+            });
+          }
+          try {
+            const peerConnected = payload.peerConnected !== false;
+            const session = establishPair(payload, peerConnected);
+            if (peerConnected && isOffererRole(session.role)) {
+              void startConnectionWithSession(session);
+            }
+          } catch (err) {
+            setError(err instanceof Error ? err.message : 'Invalid resume response');
+          }
+          break;
+        }
+        case 'peer-resumed': {
+          const payload = message.payload as {
+            sessionId?: string;
+            peer?: { deviceId?: string; displayName?: string };
+          };
+          const session = sessionRef.current;
+          if (session && payload.sessionId === session.sessionId) {
+            if (payload.peer?.deviceId) {
+              const peer: P2PDevice = {
+                ...session.peer,
+                deviceId: payload.peer.deviceId,
+                displayName: payload.peer.displayName || session.peer.displayName,
+                status: 'online',
+                lastSeenAt: Date.now(),
+              };
+              sessionRef.current = { ...session, peer };
+              setRemoteDevice(peer);
+            }
+            setPeerOnline(true);
+            setError(null);
+            const currentSession = sessionRef.current;
+            if (currentSession && isOffererRole(currentSession.role)) {
+              void startConnectionWithSession(currentSession);
+            }
+          }
+          break;
+        }
         case 'offer':
           void handleIncomingOffer(
             message.payload as {
@@ -430,20 +633,44 @@ export function useP2P(): UseP2PReturn {
           );
           break;
         case 'peer-disconnect': {
-          const payload = message.payload as { sessionId?: string; from?: string };
+          const payload = message.payload as {
+            sessionId?: string;
+            from?: string;
+            sessionRetained?: boolean;
+          };
           const session = sessionRef.current;
           if (
             session &&
             (payload.sessionId === session.sessionId ||
               payload.from === session.peer.deviceId)
           ) {
-            clearPairing();
+            if (payload.sessionRetained === true) {
+              enterWaiting();
+            } else {
+              clearPairing();
+            }
           }
           break;
         }
         case 'error': {
-          const payload = message.payload as { message?: string; originalType?: string };
+          const payload = message.payload as {
+            code?: string;
+            message?: string;
+            originalType?: string;
+          };
           if (payload?.originalType === 'peer-disconnect') {
+            break;
+          }
+          if (payload?.originalType === 'resume-session') {
+            resumePendingRef.current = false;
+            if (payload.code === 'RESUME_ALREADY_ATTACHED') {
+              if (!scheduleResumeRetry()) {
+                setError(formatPairingError(payload, 'Session is already active'));
+              }
+              break;
+            }
+            clearPairing();
+            setError(formatPairingError(payload, 'Reconnect failed'));
             break;
           }
           setError(payload?.message || 'Signaling error');
@@ -456,10 +683,21 @@ export function useP2P(): UseP2PReturn {
       if (!active) {
         return;
       }
+      if (state === 'open') {
+        setSocketConnected(true);
+        return;
+      }
       if (state === 'closed') {
-        clearPairing();
+        clearResumeRetry();
+        setSocketConnected(false);
+        setRegistered(false);
         discoveredDevicesRef.current = [];
         setDiscoveredDevices([]);
+        if (sessionRef.current) {
+          enterWaiting();
+        } else {
+          clearPairing();
+        }
       }
     });
 
@@ -471,17 +709,9 @@ export function useP2P(): UseP2PReturn {
 
     return () => {
       active = false;
-      const session = sessionRef.current;
-      if (session && signalClient.isConnected()) {
-        signalClient.sendPeerDisconnect(
-          session.sessionId,
-          session.peer.deviceId,
-          'client-unmount'
-        );
-      } else if (shortCodeRef.current && signalClient.isConnected()) {
-        signalClient.revokeShortCode(shortCodeRef.current).catch(() => undefined);
-      }
-      clearPairing();
+      // Do not send peer-disconnect here: page unload/reload is a transient
+      // disconnect and should be resumable. Explicit Disconnect sends it.
+      clearResumeRetry();
       unsubMessage();
       unsubState();
       signalClient.disconnect();
@@ -489,50 +719,15 @@ export function useP2P(): UseP2PReturn {
   }, [
     applyServerConfig,
     clearPairing,
+    clearResumeRetry,
+    enterWaiting,
     establishPair,
     handleIncomingAnswer,
     handleIncomingIceCandidate,
     handleIncomingOffer,
+    scheduleResumeRetry,
+    startConnectionWithSession,
   ]);
-
-  const startConnectionWithSession = useCallback(
-    async (session: ActiveSession) => {
-      try {
-        setIsConnecting(true);
-        setError(null);
-        const existing = connectionRef.current;
-        if (existing) {
-          connectionRef.current = null;
-          existing.close();
-          p2pTextShare.close();
-          p2pFileTransfer.close();
-        }
-
-        const connection = createConnection('offerer', session);
-        connectionRef.current = connection;
-        const offer = await connection.createOffer();
-        if (connectionRef.current !== connection) {
-          return;
-        }
-        signalClient.sendOffer(session.sessionId, session.peer.deviceId, offer);
-      } catch (err) {
-        if (connectionRef.current) {
-          const connection = connectionRef.current;
-          connectionRef.current = null;
-          connection.close();
-          p2pTextShare.close();
-          p2pFileTransfer.close();
-        }
-        if (signalClient.isConnected()) {
-          signalClient.sendPeerDisconnect(session.sessionId, session.peer.deviceId, 'offer-failed');
-        }
-        clearPairing();
-        setIsConnecting(false);
-        setError(err instanceof Error ? err.message : 'Connection failed');
-      }
-    },
-    [clearPairing, createConnection]
-  );
 
   const connect = useCallback(
     async (deviceId: string) => {
@@ -547,7 +742,7 @@ export function useP2P(): UseP2PReturn {
         await startConnectionWithSession(session);
       } catch (err) {
         setIsConnecting(false);
-        setError(err instanceof Error ? err.message : 'Connection failed');
+        setError(formatPairingError(err, 'Connection failed'));
       }
     },
     [establishPair, startConnectionWithSession]
@@ -563,7 +758,7 @@ export function useP2P(): UseP2PReturn {
         await startConnectionWithSession(session);
       } catch (err) {
         setIsConnecting(false);
-        setError(err instanceof Error ? err.message : 'Invalid short code');
+        setError(formatPairingError(err, 'Invalid short code'));
       }
     },
     [establishPair, startConnectionWithSession]
@@ -645,6 +840,10 @@ export function useP2P(): UseP2PReturn {
 
   return {
     isConnected,
+    hasSession,
+    socketConnected,
+    registered,
+    peerOnline,
     remoteDevice,
     discoveredDevices,
     shortCode,
@@ -654,6 +853,7 @@ export function useP2P(): UseP2PReturn {
     publicMode: serverConfig.publicMode,
     discoveryEnabled: serverConfig.discoveryEnabled,
     pairingConfig: serverConfig.pairing,
+    disconnectGraceMs: serverConfig.disconnectGraceMs,
     connect,
     connectWithCode,
     disconnect,

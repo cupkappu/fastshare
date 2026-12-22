@@ -36,6 +36,7 @@ const CODE_PATTERN = /^[A-Z2-7]{6}-[A-Z2-7]{2}$/;
 const DEVICE_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 const TRANSFER_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/i;
+const RESUME_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
 const MIME_TYPES = {
   '.html': 'text/html',
@@ -92,6 +93,7 @@ export function loadConfig(env = process.env) {
   const maxAttempts = parseBoundedInt(env.PAIRING_CODE_MAX_ATTEMPTS, 5, 1, 10);
   const verifyWindowSeconds = parseBoundedInt(env.PAIRING_VERIFY_WINDOW_SECONDS, 60, 10, 600);
   const transferIdleTtlSeconds = parseBoundedInt(env.RELAY_TRANSFER_IDLE_TTL_SECONDS, 300, 1, 3600);
+  const disconnectGraceSeconds = parseBoundedInt(env.DISCONNECT_GRACE_SECONDS, 300, 0, 3600);
   const pruneIntervalMs = parseBoundedInt(env.TRANSFER_PRUNE_INTERVAL_MS, 2000, 100, 60000);
   return {
     publicMode,
@@ -103,6 +105,7 @@ export function loadConfig(env = process.env) {
       verifyWindowMs: verifyWindowSeconds * 1000,
     },
     relayTransferIdleTtlMs: transferIdleTtlSeconds * 1000,
+    disconnectGraceMs: disconnectGraceSeconds * 1000,
     pruneIntervalMs,
   };
 }
@@ -192,6 +195,7 @@ export class FileTransferServer {
     this.pairing = this.config.pairing;
     this.transferIdleTtlMs =
       this.config.relayTransferIdleTtlMs ?? DEFAULT_TRANSFER_IDLE_TTL_MS;
+    this.disconnectGraceMs = this.config.disconnectGraceMs ?? 300000;
     this.pruneIntervalMs = this.config.pruneIntervalMs ?? 2000;
     this.server = createServer((req, res) => this.handleHttp(req, res));
     this.wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD });
@@ -203,6 +207,7 @@ export class FileTransferServer {
     this.usedCodeHashes = new Map();
     this.failedCodeAttempts = new Map();
     this.sessions = new Map();
+    this.resumeTokens = new Map();
 
     this.server.on('upgrade', (request, socket, head) => {
       let url;
@@ -240,6 +245,7 @@ export class FileTransferServer {
         maxAttempts: this.pairing.maxAttempts,
         verifyWindowMs: this.pairing.verifyWindowMs,
       },
+      disconnectGraceMs: this.disconnectGraceMs,
     };
   }
 
@@ -393,11 +399,17 @@ export class FileTransferServer {
       case 'revoke-short-code':
         this.handleRevokeShortCode(conn, payload);
         return;
+      case 'resume-session':
+        this.handleResumeSession(conn, payload);
+        return;
       case 'lan-connect':
         this.handleLanConnect(conn, payload);
         return;
       case 'peer-disconnect':
         this.handlePeerDisconnect(conn, payload);
+        return;
+      case 'transport-lost':
+        this.handleTransportLost(conn, payload);
         return;
       case 'discover':
         if (conn.endpoint !== 'signal') {
@@ -478,6 +490,7 @@ export class FileTransferServer {
           codeTtlMs: this.pairing.codeTtlMs,
           maxAttempts: this.pairing.maxAttempts,
         },
+        disconnectGraceMs: this.disconnectGraceMs,
         timestamp: Date.now(),
       },
     });
@@ -587,8 +600,14 @@ export class FileTransferServer {
       return;
     }
     if (conn.session) {
-      this.sendError(conn, 'ALREADY_PAIRED', 'Disconnect before generating a new code', 'generate-short-code');
-      return;
+      const membership = this.getAttachedMembership(conn);
+      if (!membership || this.isMemberAttached(membership.session, membership.otherSlot)) {
+        this.sendError(conn, 'ALREADY_PAIRED', 'Disconnect before generating a new code', 'generate-short-code');
+        return;
+      }
+      // Generating a new code from a retained waiting session is an explicit
+      // abandon/unpair of that session (revokes its resume tokens immediately).
+      this.endSession(membership.session, 'new-pairing', { notify: false });
     }
     this.revokeActiveCodeFor(conn);
 
@@ -692,9 +711,18 @@ export class FileTransferServer {
       this.sendError(conn, 'NOT_REGISTERED', 'Register before verifying a code', 'verify-short-code');
       return;
     }
+    let waitingMembership = null;
     if (conn.session) {
-      this.sendError(conn, 'ALREADY_PAIRED', 'Already paired', 'verify-short-code');
-      return;
+      const membership = this.getAttachedMembership(conn);
+      if (!membership || this.isMemberAttached(membership.session, membership.otherSlot)) {
+        this.sendError(conn, 'ALREADY_PAIRED', 'Already paired', 'verify-short-code');
+        return;
+      }
+      // A client still attached to a retained waiting session (e.g. an old
+      // client without a resume token) may verify a new code, but the waiting
+      // session is only abandoned after verification succeeds (or explicit
+      // peer-disconnect); failed attempts keep the waiting session/tokens.
+      waitingMembership = membership;
     }
 
     const now = Date.now();
@@ -729,14 +757,20 @@ export class FileTransferServer {
       return;
     }
 
-    const usedUntil = this.usedCodeHashes.get(hash);
-    if (usedUntil !== undefined) {
-      if (usedUntil > now) {
+    const usedRecord = this.usedCodeHashes.get(hash);
+    if (usedRecord !== undefined) {
+      if (usedRecord.expiresAt > now) {
+        if (usedRecord.endpoint !== conn.endpoint) {
+          // Wrong endpoint: reject like an unknown code without counting a
+          // per-code failure or burning a code from the other endpoint.
+          this.sendError(conn, 'SHORT_CODE_INVALID', 'Short code not found', 'verify-short-code');
+          return;
+        }
         this.failCodeVerification(
           conn,
           null,
           hash,
-          usedUntil,
+          usedRecord.expiresAt,
           now,
           'SHORT_CODE_USED',
           'Short code has already been used'
@@ -747,7 +781,7 @@ export class FileTransferServer {
     }
 
     const entry = this.codesByHash.get(hash);
-    if (!entry || entry.endpoint !== conn.endpoint) {
+    if (!entry) {
       this.failCodeVerification(
         conn,
         null,
@@ -757,6 +791,14 @@ export class FileTransferServer {
         'SHORT_CODE_INVALID',
         'Short code not found'
       );
+      return;
+    }
+    if (entry.endpoint !== conn.endpoint) {
+      // Valid code presented on the wrong endpoint (e.g. a QR scanned in the
+      // wrong mode): reject without recording a per-code failure so repeated
+      // wrong-endpoint attempts cannot burn/DoS the valid code. The
+      // per-connection verify window above still applies.
+      this.sendError(conn, 'SHORT_CODE_INVALID', 'Short code not found', 'verify-short-code');
       return;
     }
 
@@ -803,17 +845,25 @@ export class FileTransferServer {
     }
 
     // Atomic one-time claim: consume the code and bind both authenticated sockets
-    // before any further message can be processed.
+    // before any further message can be processed. A retained waiting session
+    // is abandoned only now, after all verification checks passed.
+    if (waitingMembership && !waitingMembership.session.closed) {
+      this.endSession(waitingMembership.session, 'new-pairing', { notify: false });
+    }
     this.removeCodeEntry(entry);
-    this.usedCodeHashes.set(hash, entry.expiresAt);
+    this.usedCodeHashes.set(hash, { expiresAt: entry.expiresAt, endpoint: entry.endpoint });
 
-    const session = this.createSession(entry.owner, conn, 'short-code', conn.endpoint);
-    if (!session) {
+    const created = this.createSession(entry.owner, conn, 'short-code', conn.endpoint, {
+      a: 'generator',
+      b: 'verifier',
+    });
+    if (!created) {
       this.sendError(conn, 'PAIRING_UNAVAILABLE', 'Unable to establish pairing', 'verify-short-code');
       return;
     }
+    const { session, tokens } = created;
 
-    this.sendPairEstablished(session, entry.owner, 'generator');
+    this.sendPairEstablished(session, entry.owner, 'generator', tokens.a);
     this.send(conn.ws, {
       type: 'short-code-verified',
       payload: {
@@ -821,6 +871,7 @@ export class FileTransferServer {
         role: 'verifier',
         reason: session.reason,
         peer: this.peerInfo(entry.owner),
+        resumeToken: tokens.b,
       },
     });
     logger.info('Pairing established', {
@@ -891,13 +942,17 @@ export class FileTransferServer {
       this.sendError(conn, 'PAIRING_UNAVAILABLE', 'Unable to connect to target', 'lan-connect');
       return;
     }
-    const session = this.createSession(conn, target, 'trusted-lan', conn.endpoint);
-    if (!session) {
+    const created = this.createSession(conn, target, 'trusted-lan', conn.endpoint, {
+      a: 'initiator',
+      b: 'responder',
+    });
+    if (!created) {
       this.sendError(conn, 'PAIRING_UNAVAILABLE', 'Unable to establish pairing', 'lan-connect');
       return;
     }
-    this.sendPairEstablished(session, conn, 'initiator');
-    this.sendPairEstablished(session, target, 'responder');
+    const { session, tokens } = created;
+    this.sendPairEstablished(session, conn, 'initiator', tokens.a);
+    this.sendPairEstablished(session, target, 'responder', tokens.b);
     logger.info('Pairing established', {
       endpoint: session.endpoint,
       reason: 'trusted-lan',
@@ -913,6 +968,7 @@ export class FileTransferServer {
     if (
       !session ||
       session.closed ||
+      session.transportWaiting ||
       !conn.peer ||
       conn.peer.session !== session ||
       conn.peer.ws.readyState !== WebSocket.OPEN
@@ -940,25 +996,110 @@ export class FileTransferServer {
   }
 
   handlePeerDisconnect(conn, payload) {
-    const session = this.requireSession(conn, payload, 'peer-disconnect');
-    if (!session) {
+    if (!conn.registered) {
+      this.sendError(conn, 'NOT_REGISTERED', 'Register first', 'peer-disconnect');
       return;
     }
-    const peer = conn.peer;
+    const membership = this.getAttachedMembership(conn);
+    if (!membership) {
+      this.sendError(conn, 'NOT_PAIRED', 'Pairing required', 'peer-disconnect');
+      return;
+    }
+    const { session, otherSlot } = membership;
+    if (!isPlainObject(payload)) {
+      this.sendError(conn, 'INVALID_FORMAT', 'Invalid payload', 'peer-disconnect');
+      return;
+    }
+    if (payload.sessionId !== session.id) {
+      this.sendError(conn, 'FORBIDDEN_SESSION', 'Message does not belong to this session', 'peer-disconnect');
+      return;
+    }
+    if (payload.from !== undefined && payload.from !== conn.deviceId) {
+      this.sendError(conn, 'FORBIDDEN_SOURCE', 'Message source does not match connection', 'peer-disconnect');
+      return;
+    }
+    const peer = session[otherSlot];
+    if (payload.to !== undefined && payload.to !== peer.deviceId) {
+      this.sendError(conn, 'FORBIDDEN_TARGET', 'Message target is not your paired peer', 'peer-disconnect');
+      return;
+    }
     const reason =
       typeof payload.reason === 'string'
         ? payload.reason.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64)
         : 'local-disconnect';
-    this.send(peer.ws, {
-      type: 'peer-disconnect',
-      payload: {
-        sessionId: session.id,
-        from: conn.deviceId,
-        to: peer.deviceId,
-        reason,
-      },
-    });
+    // Explicit Disconnect/Unpair revokes immediately, with no reconnect grace,
+    // even when the peer is already offline (waiting state).
+    if (this.isMemberAttached(session, otherSlot)) {
+      this.send(peer.ws, {
+        type: 'peer-disconnect',
+        payload: {
+          sessionId: session.id,
+          from: conn.deviceId,
+          to: peer.deviceId,
+          reason,
+          sessionRetained: false,
+          peerConnected: false,
+        },
+      });
+    }
     this.endSession(session, reason, { notify: false });
+  }
+
+  handleTransportLost(conn, payload) {
+    if (conn.endpoint !== 'signal') {
+      this.sendError(conn, 'INVALID_FORMAT', 'transport-lost is only valid on /signal', 'transport-lost');
+      return;
+    }
+    if (!conn.registered) {
+      this.sendError(conn, 'NOT_REGISTERED', 'Register first', 'transport-lost');
+      return;
+    }
+    const membership = this.getAttachedMembership(conn);
+    if (!membership) {
+      this.sendError(conn, 'NOT_PAIRED', 'Pairing required', 'transport-lost');
+      return;
+    }
+    const { session, otherSlot } = membership;
+    if (!isPlainObject(payload)) {
+      this.sendError(conn, 'INVALID_FORMAT', 'Invalid payload', 'transport-lost');
+      return;
+    }
+    if (payload.sessionId !== session.id) {
+      this.sendError(conn, 'FORBIDDEN_SESSION', 'Message does not belong to this session', 'transport-lost');
+      return;
+    }
+    if (payload.from !== undefined && payload.from !== conn.deviceId) {
+      this.sendError(conn, 'FORBIDDEN_SOURCE', 'Message source does not match connection', 'transport-lost');
+      return;
+    }
+    const peer = session[otherSlot];
+    if (payload.to !== undefined && payload.to !== peer.deviceId) {
+      this.sendError(conn, 'FORBIDDEN_TARGET', 'Message target is not your paired peer', 'transport-lost');
+      return;
+    }
+    const reason =
+      typeof payload.reason === 'string'
+        ? payload.reason.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64)
+        : 'transport-disconnected';
+    // Transient P2P transport loss: keep the session and resume tokens, mark
+    // the session waiting (no forwarding), and notify the peer. T3 grace still
+    // starts only after BOTH WebSocket peers disconnect.
+    session.transportWaiting = true;
+    if (this.isMemberAttached(session, otherSlot)) {
+      this.send(peer.ws, {
+        type: 'peer-disconnect',
+        payload: {
+          sessionId: session.id,
+          from: conn.deviceId,
+          to: peer.deviceId,
+          reason,
+          sessionRetained: true,
+          peerConnected: false,
+          graceUntil: null,
+        },
+      });
+    }
+    logger.info('P2P transport waiting', { endpoint: session.endpoint });
   }
 
   handleP2POffer(conn, payload) {
@@ -1323,7 +1464,7 @@ export class FileTransferServer {
     });
   }
 
-  createSession(a, b, reason, endpoint) {
+  createSession(a, b, reason, endpoint, roles = { a: 'generator', b: 'verifier' }) {
     if (
       !a ||
       !b ||
@@ -1348,23 +1489,184 @@ export class FileTransferServer {
       reason,
       a,
       b,
+      roles: { ...roles },
       createdAt: Date.now(),
       closed: false,
       transfers: new Map(),
+      graceUntil: null,
+      transportWaiting: false,
+      resumeTokenHashes: { a: null, b: null },
     };
     this.sessions.set(id, session);
     a.session = session;
     a.peer = b;
     b.session = session;
     b.peer = a;
-    return session;
+    const tokens = {
+      a: this.issueResumeToken(session, 'a'),
+      b: this.issueResumeToken(session, 'b'),
+    };
+    return { session, tokens };
+  }
+
+  issueResumeToken(session, slot) {
+    const token = crypto.randomBytes(32).toString('base64url');
+    const hash = sha256Hex(token);
+    this.resumeTokens.set(hash, { session, slot });
+    session.resumeTokenHashes[slot] = hash;
+    return token;
+  }
+
+  revokeResumeToken(session, slot) {
+    const hash = session.resumeTokenHashes?.[slot];
+    if (!hash) {
+      return;
+    }
+    const record = this.resumeTokens.get(hash);
+    if (record && record.session === session) {
+      this.resumeTokens.delete(hash);
+    }
+    session.resumeTokenHashes[slot] = null;
+  }
+
+  isMemberAttached(session, slot) {
+    const member = session[slot];
+    return !!member && member.session === session && member.ws.readyState === WebSocket.OPEN;
+  }
+
+  getAttachedMembership(conn) {
+    const session = conn.session;
+    if (!session || session.closed) {
+      return null;
+    }
+    let slot = null;
+    if (session.a === conn) {
+      slot = 'a';
+    } else if (session.b === conn) {
+      slot = 'b';
+    }
+    if (!slot) {
+      return null;
+    }
+    return { session, slot, otherSlot: slot === 'a' ? 'b' : 'a' };
+  }
+
+  handleResumeSession(conn, payload) {
+    if (!conn.registered) {
+      this.sendError(conn, 'NOT_REGISTERED', 'Register before resuming a session', 'resume-session');
+      return;
+    }
+    if (conn.session) {
+      this.sendError(conn, 'ALREADY_PAIRED', 'Already paired', 'resume-session');
+      return;
+    }
+    const token = payload.resumeToken;
+    if (typeof token !== 'string' || !RESUME_TOKEN_PATTERN.test(token)) {
+      this.sendError(conn, 'RESUME_TOKEN_INVALID', 'Resume token is invalid or expired', 'resume-session');
+      return;
+    }
+    const hash = sha256Hex(token);
+    const record = this.resumeTokens.get(hash);
+    if (!record) {
+      this.sendError(conn, 'RESUME_TOKEN_INVALID', 'Resume token is invalid or expired', 'resume-session');
+      return;
+    }
+    const { session, slot } = record;
+    if (session.closed || session.endpoint !== conn.endpoint) {
+      this.sendError(conn, 'RESUME_TOKEN_INVALID', 'Resume token is invalid or expired', 'resume-session');
+      return;
+    }
+    const member = session[slot];
+    if (!member) {
+      this.sendError(conn, 'RESUME_TOKEN_INVALID', 'Resume token is invalid or expired', 'resume-session');
+      return;
+    }
+    if (this.isMemberAttached(session, slot)) {
+      this.sendError(
+        conn,
+        'RESUME_ALREADY_ATTACHED',
+        'Session is already attached to another connection',
+        'resume-session'
+      );
+      return;
+    }
+    const now = Date.now();
+    if (session.graceUntil !== null && now >= session.graceUntil) {
+      this.endSession(session, 'grace-expired', { notify: false });
+      this.sendError(conn, 'RESUME_EXPIRED', 'Reconnect grace period has expired', 'resume-session');
+      return;
+    }
+    const otherSlot = slot === 'a' ? 'b' : 'a';
+    const other = session[otherSlot];
+
+    // One-time rotation: the presented token hash is consumed before rebinding.
+    this.resumeTokens.delete(hash);
+    session.resumeTokenHashes[slot] = null;
+    const newToken = this.issueResumeToken(session, slot);
+    // A reattached peer means at least one peer is connected again: cancel grace
+    // and clear any P2P transport-waiting state so renegotiation can proceed.
+    session.graceUntil = null;
+    session.transportWaiting = false;
+
+    // Restore the server-issued opaque identity bound to this session slot.
+    if (this.discoveryEnabled) {
+      const index = this.deviceIndexes[conn.endpoint];
+      if (index.get(conn.deviceId) === conn) {
+        index.delete(conn.deviceId);
+      }
+    }
+    conn.deviceId = member.deviceId;
+    conn.displayName = member.displayName;
+    if (this.discoveryEnabled) {
+      this.deviceIndexes[conn.endpoint].set(conn.deviceId, conn);
+    }
+    session[slot] = conn;
+    conn.session = session;
+    conn.peer = other;
+    this.revokeActiveCodeFor(conn);
+
+    const otherAttached = this.isMemberAttached(session, otherSlot);
+    if (otherAttached) {
+      other.peer = conn;
+    }
+
+    this.send(conn.ws, {
+      type: 'pair-resumed',
+      payload: {
+        sessionId: session.id,
+        role: session.roles?.[slot] ?? 'member',
+        reason: session.reason,
+        peer: this.peerInfo(other),
+        resumeToken: newToken,
+        deviceId: conn.deviceId,
+        peerConnected: otherAttached,
+        disconnectGraceMs: this.disconnectGraceMs,
+      },
+    });
+    if (otherAttached) {
+      this.send(other.ws, {
+        type: 'peer-resumed',
+        payload: {
+          sessionId: session.id,
+          role: session.roles?.[otherSlot] ?? 'member',
+          peer: this.peerInfo(conn),
+        },
+      });
+    }
+    if (this.discoveryEnabled) {
+      this.broadcastList(session.endpoint);
+    }
+    logger.info('Pairing resumed', {
+      endpoint: session.endpoint,
+      peerConnected: otherAttached,
+    });
   }
 
   peerInfo(conn) {
     return { deviceId: conn.deviceId, displayName: conn.displayName };
   }
 
-  sendPairEstablished(session, conn, role) {
+  sendPairEstablished(session, conn, role, resumeToken) {
     this.send(conn.ws, {
       type: 'pair-established',
       payload: {
@@ -1372,6 +1674,7 @@ export class FileTransferServer {
         role,
         reason: session.reason,
         peer: this.peerInfo(conn.peer),
+        ...(resumeToken ? { resumeToken } : {}),
       },
     });
   }
@@ -1394,7 +1697,11 @@ export class FileTransferServer {
       return;
     }
     session.closed = true;
+    session.graceUntil = null;
+    session.transportWaiting = false;
     this.sessions.delete(session.id);
+    this.revokeResumeToken(session, 'a');
+    this.revokeResumeToken(session, 'b');
     const members = [session.a, session.b];
     for (const member of members) {
       this.revokeActiveCodeFor(member);
@@ -1420,10 +1727,55 @@ export class FileTransferServer {
               from: other.deviceId,
               to: member.deviceId,
               reason,
+              sessionRetained: false,
+              peerConnected: false,
             },
           });
         }
       }
+    }
+  }
+
+  detachMember(session, conn, reason) {
+    if (!session || session.closed || conn.session !== session) {
+      return;
+    }
+    let slot = null;
+    if (session.a === conn) {
+      slot = 'a';
+    } else if (session.b === conn) {
+      slot = 'b';
+    }
+    if (!slot) {
+      return;
+    }
+    conn.session = null;
+    conn.peer = null;
+    const otherSlot = slot === 'a' ? 'b' : 'a';
+    const other = session[otherSlot];
+    if (this.isMemberAttached(session, otherSlot)) {
+      // One peer is still connected: keep the session waiting; the grace timer
+      // only starts after BOTH peers are disconnected.
+      session.graceUntil = null;
+      this.send(other.ws, {
+        type: 'peer-disconnect',
+        payload: {
+          sessionId: session.id,
+          from: conn.deviceId,
+          to: other.deviceId,
+          reason,
+          sessionRetained: true,
+          peerConnected: false,
+          graceUntil: null,
+        },
+      });
+      return;
+    }
+    // Last peer disconnected: start grace or clean up immediately when disabled.
+    if (this.disconnectGraceMs > 0) {
+      session.graceUntil = Date.now() + this.disconnectGraceMs;
+    } else {
+      this.endSession(session, 'grace-disabled', { notify: false });
     }
   }
 
@@ -1433,7 +1785,7 @@ export class FileTransferServer {
     }
     conn._cleaned = true;
     if (conn.session && !conn.session.closed) {
-      this.endSession(conn.session, 'peer-disconnected', { notify: true, exclude: conn });
+      this.detachMember(conn.session, conn, 'peer-disconnected');
     }
     this.revokeActiveCodeFor(conn);
     if (this.discoveryEnabled && conn.registered && conn.deviceId) {
@@ -1460,8 +1812,8 @@ export class FileTransferServer {
         this.removeCodeEntry(entry);
       }
     }
-    for (const [hash, expiresAt] of this.usedCodeHashes.entries()) {
-      if (expiresAt <= now) {
+    for (const [hash, record] of this.usedCodeHashes.entries()) {
+      if (record.expiresAt <= now) {
         this.usedCodeHashes.delete(hash);
       }
     }
@@ -1470,7 +1822,14 @@ export class FileTransferServer {
         this.failedCodeAttempts.delete(hash);
       }
     }
-    for (const session of this.sessions.values()) {
+    for (const session of [...this.sessions.values()]) {
+      if (session.closed) {
+        continue;
+      }
+      if (session.graceUntil !== null && now >= session.graceUntil) {
+        this.endSession(session, 'grace-expired', { notify: false });
+        continue;
+      }
       for (const [transferId, transfer] of session.transfers.entries()) {
         const lastActivity = transfer.lastActivityAt ?? transfer.createdAt;
         if (now - lastActivity > this.transferIdleTtlMs) {
@@ -1524,6 +1883,7 @@ export class FileTransferServer {
     this.usedCodeHashes.clear();
     this.failedCodeAttempts.clear();
     this.sessions.clear();
+    this.resumeTokens.clear();
     logger.info('Server stopped');
   }
 }
