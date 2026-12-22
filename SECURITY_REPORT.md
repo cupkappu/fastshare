@@ -8,7 +8,7 @@
 ## Phase 2 (2026-12-22): same-account header identity, discovery, click-to-connect
 
 **Branch**: `feat/phase2-header-account` (based on `main` at `60abd77`, Phase 1 merge)
-**PR**: pending (draft PR opened after local verification; update with URL/head before final handoff)
+**PR**: https://github.com/cupkappu/fastshare/pull/5 (draft, open; code commit `83c34acfc31dfd24e956bee172a5d6b200bb5167`, followed by a report-only commit on the same branch)
 **Deployment**: none. Not merged. Not deployed. No production/Caddy/real-domain/secret changes; ops owns the staged Caddy share-site change and applies it only after review/deploy. All verification used isolated loopback backends, local header-injecting proxies, synthetic data, and local browser contexts.
 **Scope**: Phase 2 only on top of Phase 1. Phase 1 TTL/grace/resume/QR, public-mode isolation, server-generated IDs, per-message session authorization, and trusted-LAN behavior remain intact. No in-app camera scanning; no auth-logout WS recheck (known limitation retained).
 
@@ -37,9 +37,9 @@
 
 ### Verification
 
-- Local full Playwright suite (CI-style env, workers=1, retries=0): pending final run (see cleanup checklist for final numbers).
-- New tests: `tests/e2e/phase2-header-identity.spec.ts` (7 protocol/security tests) and `tests/e2e/phase2-header-browser.spec.ts` (2 browser tests through local header-injecting reverse proxies) — pending final aggregate record.
-- Type-check/build, compose config, smoke script, and remote GitHub Actions CI: pending final record.
+- Local full Playwright suite (CI-style env, workers=1, retries=0): **63 passed (3.3m)** in `tests/e2e` (54 existing + 7 new protocol + 2 new browser tests), `exit=0`; artifacts gitignored.
+- New tests: `tests/e2e/phase2-header-identity.spec.ts` (7 protocol/security tests, 9/9 combined Phase 2 targeted run 18.4s) and `tests/e2e/phase2-header-browser.spec.ts` (2 browser tests through local header-injecting reverse proxies, Relay + P2P WebRTC); targeted public-browser regression 2/2 PASS.
+- Type-check (`tsc --noEmit`) PASS; build (`tsc && vite build`) PASS; `node --check server/index.js` PASS; `docker compose -f docker-compose.yml|dev|test-p2p config` PASS (IDENTITY_MODE off, PROXY_TOKEN empty, main compose host_ip 127.0.0.1); smoke `node test-signaling.cjs` against local server PASS (no code in log); **remote GitHub Actions CI run `50987404121` (`83c34ac`): build PASS, test PASS (conclusion success); docker job skipped by workflow (only runs on main/develop).** The report-only commit on the same branch triggers the same workflow (no runtime changes).
 
 ### Deployment / ops notes (not performed)
 
@@ -58,10 +58,10 @@
 
 ### Cleanup checklist (Phase 2)
 
-- [ ] Local test backends/proxies stopped; temporary logs/artifacts cleaned; no production/Caddy/secrets touched.
-- [ ] Type-check/build/smoke/compose config + full Playwright suite + CI recorded green.
-- [ ] PR opened (not merged/deployed), head/PR URL recorded here and in final report.
-- [ ] No token/account/code/resume-token leaks in logs or repo.
+- [x] Local test backends/proxies stopped; temporary `/tmp/fastshare-phase2-*` logs removed; no listeners left on test ports (5273/8459 verified free); no production/Caddy/secrets touched.
+- [x] Type-check/build/smoke/compose config + full Playwright suite (63/63, 3.3m) + CI run `50987404121` recorded green.
+- [x] PR opened (draft https://github.com/cupkappu/fastshare/pull/5, not merged/deployed), head/PR URL recorded here and in final report.
+- [x] No proxy token, account, short code, or resume token persisted in server/browser logs or repo; tests assert absence; synthetic tokens only in test sources.
 
 ## Phase 1 (2026-12-22): TTL semantics, reconnect grace, resume tokens, QR pairing
 
