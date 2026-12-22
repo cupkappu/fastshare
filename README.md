@@ -16,10 +16,11 @@ server-issued, short-lived, single-use code.
   (bundled `qrcode-generator`, no external QR service) encoding
   `<origin>/#pair=<CODE>&mode=p2p|relay` (URL fragment, never query string)
   with manual code entry/copy as fallback. A phone/system camera opens the URL;
-  the page switches to the encoded mode/endpoint first, waits for that
-  endpoint's WebSocket registration, auto-submits the code on the matching
-  endpoint, and removes the fragment via `history.replaceState`. Wrong-endpoint
-  code attempts are rejected without burning the valid code.
+  the page clears any existing Relay/P2P session tokens in that tab, switches to
+  the encoded mode/endpoint first, waits for that endpoint's WebSocket
+  registration, auto-submits the code on the matching endpoint, and removes the
+  fragment via `history.replaceState`. Wrong-endpoint code attempts are rejected
+  without burning the valid code.
 - **Explicit TTL semantics**: T1 code TTL applies only to unpaired one-time
   codes/QR; T2 active paired sessions have **no TTL** and are never expired or
   disconnected by time; T3 `DISCONNECT_GRACE_SECONDS` (default 300 s, 0–3600 s,
@@ -215,8 +216,11 @@ binding on an untrusted network.
    WebSocket registration, reads `#pair=CODE&mode=...`, auto-submits
    `verify-short-code` on the matching endpoint, and removes the fragment with
    `history.replaceState`) or choose **Enter Code** and type the code manually
-   (manual entry always uses the current UI mode). There is no in-app camera
-   scanner in this phase; the fragment is never sent to the server/access logs.
+   (manual entry always uses the current UI mode). Opening a QR link clears any
+   existing Relay/P2P session/token in that tab before auto-resume/pairing so a
+   same-tab full reload with a QR URL cannot leave two live sessions. There is
+   no in-app camera scanner in this phase; the fragment is never sent to the
+   server/access logs.
 3. The server atomically consumes the code and binds A and B's actual
    WebSocket connections into one session. Both sides receive a `sessionId`,
    peer display metadata, and their own one-time `resumeToken` only after this
@@ -533,6 +537,10 @@ with the bundled SHA-256 fallback.
   Disconnect/Unpair, socket close/network loss, server stop, or explicit
   revocation. This is accepted for Phase 1 (no mid-session TTL / no auth
   recheck) and will be revisited with Phase 2 header identity.
+- Known limitation: after P2P WebRTC transport loss (`transport-lost`) while
+  both WebSockets stay attached, the session waits without auto-renegotiating
+  RTC; recovery requires a WebSocket reconnect/reload (resume) or explicit
+  Disconnect/Unpair.
 - Known limitation: WebSocket upgrades do not enforce an Origin allowlist
   (including trusted-LAN discovery mode); browser cross-origin protections plus
   unguessable one-time codes/session auth and outer reverse-proxy

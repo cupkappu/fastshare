@@ -912,6 +912,77 @@ test.describe('Phase 1: TTL semantics, reconnect grace, resume tokens, QR payloa
     }
   });
 
+  test('failed verification from a waiting attached client preserves the waiting session and tokens', async () => {
+    const clients: RawClient[] = [];
+    try {
+      const owner = await connectRegistered(graceBackend.port, '/signal', 'wv-owner', 'WV Owner');
+      const verifier = await connectRegistered(graceBackend.port, '/signal', 'wv-verifier', 'WV Verifier');
+      clients.push(owner.client, verifier.client);
+      const pair = await pairByCode(owner.client, verifier.client);
+      observedCodes.push(pair.code);
+      observedTokens.push(pair.ownerToken, pair.verifierToken);
+
+      await owner.client.close();
+      const waiting = await verifier.client.waitForPayload('peer-disconnect');
+      expect(waiting.sessionRetained).toBe(true);
+
+      // A wrong code from the waiting client is rejected and must NOT abandon
+      // the waiting session or invalidate its resume tokens.
+      verifier.client.send('verify-short-code', { shortCode: 'AAAAAA-AA' });
+      await verifier.client.waitForError('SHORT_CODE_INVALID');
+
+      verifier.client.send('offer', {
+        sessionId: pair.sessionId,
+        from: verifier.deviceId,
+        to: owner.deviceId,
+        sdp: { type: 'offer', sdp: 'v=still-waiting-after-wrong-code' },
+      });
+      await verifier.client.waitForError('NOT_PAIRED');
+
+      const resumedOwner = await resumeFromFreshConnection(
+        graceBackend.port,
+        '/signal',
+        pair.ownerToken,
+        'wv-owner-resumed',
+        'WV Owner'
+      );
+      clients.push(resumedOwner.client);
+      expect(resumedOwner.result?.sessionId).toBe(pair.sessionId);
+      expect(resumedOwner.result?.peerConnected).toBe(true);
+      observedTokens.push(resumedOwner.result!.resumeToken);
+      const peerResumed = await verifier.client.waitForPayload('peer-resumed');
+      expect(peerResumed.sessionId).toBe(pair.sessionId);
+      expect(peerResumed.peer.deviceId).toBe(owner.deviceId);
+
+      // After resume, signaling works again on the preserved session.
+      resumedOwner.client.send('offer', {
+        sessionId: pair.sessionId,
+        from: owner.deviceId,
+        to: verifier.deviceId,
+        sdp: { type: 'offer', sdp: 'v=resumed-after-wrong-code' },
+      });
+      const forwarded = await verifier.client.waitForPayload('offer');
+      expect(forwarded.sessionId).toBe(pair.sessionId);
+      expect(forwarded.from).toBe(owner.deviceId);
+
+      // The verifier's own token was not revoked by the failed verification.
+      await verifier.client.close();
+      await resumedOwner.client.waitForPayload('peer-disconnect');
+      const verifierReplay = await resumeFromFreshConnection(
+        graceBackend.port,
+        '/signal',
+        pair.verifierToken,
+        'wv-verifier-resumed',
+        'WV Verifier'
+      );
+      clients.push(verifierReplay.client);
+      expect(verifierReplay.result?.sessionId).toBe(pair.sessionId);
+      expect(verifierReplay.result?.peerConnected).toBe(true);
+    } finally {
+      await Promise.all(clients.map((client) => client.close()));
+    }
+  });
+
   test('transport-lost marks P2P session waiting without revoking tokens; explicit unpair still revokes immediately', async () => {
     const clients: RawClient[] = [];
     try {
