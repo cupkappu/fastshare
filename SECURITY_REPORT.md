@@ -5,6 +5,56 @@
 **PR**: https://github.com/cupkappu/fastshare/pull/3 (draft, open; commits `bf6367a` + `f9783c5` + `745c77b` + `367890364d` + `4e39138` + `4d968ddb797c9e4dda0f81bed02cce622c1e9792` + this report-evidence commit as current head)
 **Deployment**: none. Not merged. Not deployed. No production systems, real domains, or other devices were touched; all tests used isolated loopback servers, temporary local TLS certs, browser profiles, and synthetic data.
 
+## Phase 1 (2026-12-22): TTL semantics, reconnect grace, resume tokens, QR pairing
+
+**Branch**: `feat/phase1-ttl-qr` (based on `main` at `d3b6643`)
+**PR**: https://github.com/cupkappu/fastshare/pull/4 (draft, open; head `__HEAD__`)
+**Deployment**: none. Not merged. Not deployed. No production/Caddy changes, real domains, devices, or secrets used; all verification used isolated loopback servers, synthetic data, and local browser contexts.
+**Scope**: Phase 1 only. No header identity, account discovery, or Caddy changes (Phase 2). Public-mode isolation, server-generated IDs, no IP/proxy trust, and all existing pairing/session authorization invariants are preserved.
+
+### Decisions implemented
+
+1. **T1 `PAIRING_CODE_TTL_SECONDS`**: default 120 s (clamped 1–300 s); only governs unpaired one-time codes/QR. Attempt limits, atomic consumption, revocation, and replay behavior unchanged.
+2. **T2 active session**: no TTL. An established paired session is never expired or disconnected by time; only explicit Disconnect/Unpair, socket close/network loss, server stop, or explicit revocation ends it.
+3. **T3 `DISCONNECT_GRACE_SECONDS`**: default 300 s (clamped 0–3600 s; `0` disables grace). Grace starts **only after both peers are disconnected** (last peer disconnect). While one peer remains connected, the session stays waiting with no grace timer and the remaining peer is notified (`peer-disconnect` with `sessionRetained: true`, `peerConnected: false`, `graceUntil: null`). If the remaining peer's socket closes, grace starts; explicit Disconnect/Unpair revokes immediately with no grace. During waiting/grace no messages are forwarded and old-session messages are rejected (`NOT_PAIRED`). Grace expiry cleans session/transfers/tokens and requires a new pairing/code/QR.
+4. **T4 `RELAY_TRANSFER_IDLE_TTL_SECONDS`**: default 300 s unchanged; only prunes idle in-progress relay transfers by last activity, never deletes sessions.
+5. **Resume tokens**: short-code/QR (and trusted-LAN) paired sessions issue each peer its own 32-byte random base64url token (43 chars); server stores SHA-256 hashes only in a token index and never logs plaintext. Client keeps token in memory/`sessionStorage` only (never URLs/logs/analytics). Within T3 grace (or while the session waits for the offline peer), the disconnected peer reconnects, registers, and sends `resume-session` with its token; server consumes/rotates the token, cancels grace, restores the original server-issued `deviceId`/display name to the new connection, returns `pair-resumed` (with rotated token, role, `peerConnected`) and notifies the attached peer with `peer-resumed`. Replayed/invalid/wrong-endpoint/cleaned tokens are rejected (`RESUME_TOKEN_INVALID`); grace-elapsed sessions return `RESUME_EXPIRED` (or `RESUME_TOKEN_INVALID` after cleanup); a valid token presented while its slot is already attached returns `RESUME_ALREADY_ATTACHED` without consuming it. Rejection payloads contain no session/peer metadata. Tokens are invalidated on explicit unpair, grace expiry, and old sessions. Old clients without a token cannot resume and fall back to a new code/QR. Generating a new code from a retained waiting session explicitly abandons that session and revokes its tokens.
+6. **QR pairing**: pairing UI shows a locally generated QR (bundled `qrcode-generator`, MIT; no external QR service/network call) as primary plus manual code, copy, TTL countdown, revoke, and expired-regenerate controls. QR payload is `<current origin>/#pair=<CODE>` using a URL fragment (not query string). A second device opens that URL via system camera/scanner (no in-app camera scanner); after WebSocket registration the page reads `#pair=CODE`, auto-submits `verify-short-code`, removes the fragment via `history.replaceState`, and shows clear mapped errors for expired/used/invalid/max-attempts while keeping manual entry/regenerate available. Same one-time/TTL/attempt/hash rules as manual codes; short codes are never logged.
+7. **Auth logout limitation**: existing WebSocket connections are not re-checked or closed on outer-proxy auth logout; accepted known limitation for Phase 1 (documented in README and this report; no mid-session TTL/auth recheck added).
+8. **Account policy**: unchanged. No header mode, account discovery, header trust, or Caddy changes.
+9. **UI/TTL**: connected state shows no expiry countdown; code countdown appears only before pairing; waiting/reconnecting shows peer-offline/reconnect status plus the configured grace window; explicit Disconnect remains available; P2P/Relay partial transfers still transition to visible `Error` states on explicit or transient disconnect; explicit Disconnect clears both sides immediately.
+10. **Config/docs/contract/tests**: added `DISCONNECT_GRACE_SECONDS` to `.env.example` and all compose files; updated `README.md`, `SECURITY_REPORT.md`, `specs/001-webrtc-file-share/contracts/signaling-api.md` (v2.2), `specs/001-webrtc-file-share/spec.md`, `THIRD_PARTY_NOTICES.md`; added protocol and browser tests (see below).
+
+### Verification evidence (Phase 1)
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Type check | `npm run type-check` | PASS (`tsc --noEmit`) |
+| Build | `npm run build` | PASS — `dist/index.html`, `dist/assets/index-BuR7N_St.css`, `dist/assets/index-DgSQ-TGc.js` (246.23 kB / 77.14 kB gzip) |
+| Protocol/security (existing + Phase 1) | `CI=true PLAYWRIGHT_PORT=5373 npx playwright test tests/e2e/protocol-security.spec.ts tests/e2e/phase1-ttl-qr-protocol.spec.ts --workers=1 --retries=0` | PASS — 13/13 (8 existing protocol-security + 5 Phase 1; part of full suite; existing suite also passed standalone 8/8) |
+| Full Playwright suite | `CI=true PLAYWRIGHT_PORT=5373 PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" npx playwright test --workers=1 --retries=0 --reporter=line` | **47 passed (2.7m)** with zero retries (36 existing + 5 Phase 1 protocol + 6 Phase 1 browser) |
+| Compose config | `docker compose -f docker-compose.yml config` (+ dev/test-p2p) | PASS — all three compose configs render `DISCONNECT_GRACE_SECONDS=300`; main compose remains loopback-only `host_ip: 127.0.0.1`, published `8459` |
+| Remote GitHub Actions CI | __CI__ | __CI_RESULT__ |
+
+Phase 1 coverage (automated):
+- `tests/e2e/phase1-ttl-qr-protocol.spec.ts` (5 tests): config bounds; T1/T4 do not expire active sessions; one-peer disconnect waiting past grace; both-disconnect T3 grace; valid resume with token rotation; replay/wrong-endpoint rejection; `RESUME_ALREADY_ATTACHED` non-consumption; grace expiry cleanup of session/transfers/tokens; explicit unpair immediate revoke (including while peer offline); new-code abandonment of waiting session; grace=0; invalid token metadata isolation; no short code/resume token in server logs.
+- `tests/e2e/phase1-ttl-qr-browser.spec.ts` (6 tests): QR payload `origin/#pair=CODE`, local-only QR (no external requests), auto-submit after registration, `history.replaceState` fragment removal, manual fallback, expired/used/invalid/max-attempts clear UI; connected UI has no expiry countdown; active session survives short T1/T4; one-peer waiting past grace with partial relay transfer error cleanup; resume with rotated token and replay rejection; both-reload grace resume; grace expiry cleanup + old-token rejection; P2P reload resume with WebRTC text sync; explicit Disconnect immediate revoke/clear; grace=0 behavior; no short code/token in browser or server logs.
+- Existing 36 tests (`basic`, `protocol-security`, `public-browser-e2e`, `secure-context-e2e`, `shared-textbox-*`) remain green.
+
+### Known limitations (Phase 1)
+
+- Outer-proxy authentication logout does not re-check or close an already-established WebSocket; the connection remains until explicit Disconnect/Unpair, socket close/network loss, server stop, or explicit revocation. This is accepted for Phase 1 (no mid-session TTL/auth recheck).
+- QR scanning uses the device's system camera/scanner; no in-app camera scanner this round.
+- Grace deadline is only knowable server-side once both peers are disconnected; clients show peer-offline/reconnect status with the configured grace window and receive explicit expiry/invalid feedback on resume attempt.
+- State remains in-memory/single-process (same as before); no external storage added.
+
+### Cleanup checklist (Phase 1)
+
+- [ ] Local test backends stopped; no test listeners left; temporary build/test artifacts handled per task report.
+- [x] No production systems, real domains, external devices, credentials, Caddy config, or deployment changes; no merge/deploy performed.
+- [x] No short codes or resume tokens persisted in server logs, repo files, URLs, or analytics; tests assert absence from server and browser logs and URLs.
+- [x] Changes confined to the feature branch `feat/phase1-ttl-qr`; PR opened for review only.
+
 ## 1. What changed
 
 - **Server (`server/index.js`)**

@@ -777,3 +777,81 @@ body {
 .relay-device-section .short-code-section {
   margin-top: 15px;
 }
+
+/* Session waiting / reconnect grace */
+.session-waiting {
+  text-align: center;
+  padding: 16px;
+  background: #fff8e1;
+  border: 1px solid #ffe082;
+  border-radius: 8px;
+  margin-bottom: 15px;
+}
+
+.session-waiting__title {
+  margin-bottom: 6px;
+  color: #7a4f01;
+  font-weight: 500;
+}
+
+.session-waiting__grace {
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: #8a6d3b;
+}
+
+/* QR pairing */
+.pairing-qr {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.qr-code {
+  display: inline-flex;
+  padding: 8px;
+  background: #ffffff;
+  border: 1px solid #bbdefb;
+  border-radius: 8px;
+  line-height: 0;
+}
+
+.qr-code svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+.qr-hint {
+  font-size: 12px;
+  color: #666;
+}
+
+.short-code-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: center;
+  align-items: center;
+  margin-top: 8px;
+}
+
+.copy-code-btn {
+  padding: 4px 12px;
+  background: #1976d2;
+  color: white;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.copy-code-btn:hover {
+  background: #1565c0;
+}
+
+.short-code-buttons .revoke-btn {
+  margin-top: 0;
+}

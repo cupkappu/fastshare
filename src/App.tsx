@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useWebSocket } from './hooks/useWebSocket';
 import { useP2P } from './hooks/useP2P';
 import { DeviceList } from './components/DeviceList';
@@ -14,7 +14,9 @@ import { FileTransfer, TransferMode } from './types';
 export default function App() {
   const {
     connected: relaySocketConnected,
+    registered: relayRegistered,
     pairedPeer: relayPeer,
+    peerOnline: relayPeerOnline,
     clients: relayClients,
     error: relayError,
     shortCode: relayShortCode,
@@ -22,6 +24,7 @@ export default function App() {
     publicMode: relayPublicMode,
     discoveryEnabled: relayDiscoveryEnabled,
     pairingConfig: relayPairingConfig,
+    disconnectGraceMs: relayDisconnectGraceMs,
     refreshClients,
     pairWithDiscovered: pairRelayWithDiscovered,
     connectWithCode: relayConnectWithCode,
@@ -34,6 +37,10 @@ export default function App() {
   const {
     isConnected: p2pConnected,
     isConnecting: p2pConnecting,
+    hasSession: p2pHasSession,
+    socketConnected: p2pSocketConnected,
+    registered: p2pRegistered,
+    peerOnline: p2pPeerOnline,
     remoteDevice,
     discoveredDevices,
     shortCode: p2pShortCode,
@@ -42,6 +49,7 @@ export default function App() {
     publicMode: p2pPublicMode,
     discoveryEnabled: p2pDiscoveryEnabled,
     pairingConfig: p2pPairingConfig,
+    disconnectGraceMs: p2pDisconnectGraceMs,
     connect: connectP2PDevice,
     connectWithCode: p2pConnectWithCode,
     disconnect: p2pDisconnect,
@@ -57,13 +65,40 @@ export default function App() {
   const [mode, setMode] = useState<TransferMode>('relay');
   const [shortCodeInput, setShortCodeInput] = useState('');
   const [showShortCodeModal, setShowShortCodeModal] = useState(false);
+  const [pendingPairCode, setPendingPairCode] = useState<string | null>(() =>
+    readPairCodeFromHash()
+  );
+  const pairSubmitStartedRef = useRef(false);
 
   const cryptoCapabilities = detectCryptoCapabilities();
 
-  const relayConnected = relaySocketConnected && !!relayPeer;
+  const relayConnected = relaySocketConnected && !!relayPeer && relayPeerOnline;
   const modePublicMode = mode === 'relay' ? relayPublicMode : p2pPublicMode;
   const modeDiscoveryEnabled = mode === 'relay' ? relayDiscoveryEnabled : p2pDiscoveryEnabled;
   const modePairingConfig = mode === 'relay' ? relayPairingConfig : p2pPairingConfig;
+  const modeDisconnectGraceMs =
+    mode === 'relay' ? relayDisconnectGraceMs : p2pDisconnectGraceMs;
+  const modeRegistered = mode === 'relay' ? relayRegistered : p2pRegistered;
+
+  useEffect(() => {
+    const code = pendingPairCode;
+    if (!code || !modeRegistered || pairSubmitStartedRef.current) {
+      return;
+    }
+    pairSubmitStartedRef.current = true;
+    void (async () => {
+      try {
+        if (mode === 'relay') {
+          await relayConnectWithCode(code);
+        } else {
+          await p2pConnectWithCode(code);
+        }
+      } finally {
+        clearPairFragment();
+        setPendingPairCode(null);
+      }
+    })();
+  }, [pendingPairCode, modeRegistered, mode, relayConnectWithCode, p2pConnectWithCode]);
 
   useEffect(() => {
     const handleFileIncoming = ((event: CustomEvent) => {
@@ -328,6 +363,42 @@ export default function App() {
   const currentShortCodeExpiry =
     mode === 'relay' ? relayShortCodeExpiry : p2pShortCodeExpiry;
 
+  let sessionState: 'idle' | 'connecting' | 'connected' | 'waiting' | 'reconnecting' = 'idle';
+  if (mode === 'relay') {
+    if (relayConnected) {
+      sessionState = 'connected';
+    } else if (relayPeer) {
+      sessionState = relaySocketConnected ? 'waiting' : 'reconnecting';
+    }
+  } else if (p2pConnected) {
+    sessionState = 'connected';
+  } else if (p2pHasSession) {
+    if (!p2pSocketConnected) {
+      sessionState = 'reconnecting';
+    } else if (p2pConnecting || p2pPeerOnline) {
+      sessionState = 'connecting';
+    } else {
+      sessionState = 'waiting';
+    }
+  }
+  const connectionStatusText =
+    sessionState === 'connected'
+      ? 'Connected'
+      : sessionState === 'connecting'
+        ? 'Connecting...'
+        : sessionState === 'waiting'
+          ? 'Waiting for peer'
+          : sessionState === 'reconnecting'
+            ? 'Reconnecting...'
+            : currentConnecting
+              ? 'Connecting...'
+              : 'Disconnected';
+  const graceSeconds = Math.max(0, Math.round(modeDisconnectGraceMs / 1000));
+  const graceNote =
+    graceSeconds > 0
+      ? `Reconnect grace: ${graceSeconds}s after both devices disconnect.`
+      : 'Reconnect grace disabled (0s); pair again if the peer does not return.';
+
   const showContextNotice = !cryptoCapabilities.isSecureContext || !cryptoCapabilities.hasWebCrypto;
   const contextNotice = !cryptoCapabilities.isSecureContext
     ? `当前通过非安全 HTTP 上下文访问：${
@@ -341,10 +412,10 @@ export default function App() {
 
   const pairingNotice = modeDiscoveryEnabled
     ? '可信 LAN 发现已由服务端显式启用（TRUSTED_LAN_DISCOVERY）：仅用于可信局域网；所有会话仍由服务端授权。'
-    : `公网模式（默认）：不注册广播、不列出设备，不能凭 ID 交互；仅通过服务端一次性配对码连接。配对码有效期 ${Math.max(
+    : `公网模式（默认）：不注册广播、不列出设备，不能凭 ID 交互；仅通过服务端一次性配对码或 QR 连接。配对码有效期 ${Math.max(
         1,
         Math.round(modePairingConfig.codeTtlMs / 1000)
-      )} 秒，最多 ${modePairingConfig.maxAttempts} 次尝试。`;
+      )} 秒，最多 ${modePairingConfig.maxAttempts} 次尝试。已建立连接不会因时间过期；双方都断开后保留 ${graceSeconds} 秒重连宽限（resume token），期间可自动重连。`;
 
   const pairingPanel = (
     <PairingPanel
@@ -368,6 +439,8 @@ export default function App() {
       data-discovery-enabled={String(modeDiscoveryEnabled)}
       data-pairing-ttl-ms={String(modePairingConfig.codeTtlMs)}
       data-pairing-max-attempts={String(modePairingConfig.maxAttempts)}
+      data-disconnect-grace-ms={String(modeDisconnectGraceMs)}
+      data-session-state={sessionState}
     >
       <header className="app-header">
         <h1>FastShare</h1>
@@ -388,6 +461,7 @@ export default function App() {
         <ConnectionStatus
           connected={currentConnected}
           connecting={currentConnecting}
+          statusText={connectionStatusText}
           clientId={
             mode === 'relay' ? (relayPeer?.deviceId ?? null) : (remoteDevice?.deviceId ?? null)
           }
@@ -428,11 +502,27 @@ export default function App() {
                 }}
                 onRefresh={refreshClients}
               />
-              {relayPeer ? (
+              {relayConnected && relayPeer ? (
                 <div className="connected-device">
                   <p>
                     Connected to: <strong>{relayPeer.displayName}</strong>
                   </p>
+                  <button onClick={relayUnpair} className="disconnect-btn">
+                    Disconnect
+                  </button>
+                </div>
+              ) : relayPeer ? (
+                <div
+                  className="session-waiting"
+                  data-session-state={sessionState}
+                  data-grace-ms={modeDisconnectGraceMs}
+                >
+                  <p className="session-waiting__title">
+                    {sessionState === 'reconnecting'
+                      ? 'Connection lost — reconnecting…'
+                      : 'Peer disconnected — waiting for them to reconnect.'}
+                  </p>
+                  <p className="session-waiting__grace">{graceNote}</p>
                   <button onClick={relayUnpair} className="disconnect-btn">
                     Disconnect
                   </button>
@@ -455,6 +545,24 @@ export default function App() {
                   <p>
                     Connected to: <strong>{remoteDevice?.displayName}</strong>
                   </p>
+                  <button onClick={p2pDisconnect} className="disconnect-btn">
+                    Disconnect
+                  </button>
+                </div>
+              ) : p2pHasSession ? (
+                <div
+                  className="session-waiting"
+                  data-session-state={sessionState}
+                  data-grace-ms={modeDisconnectGraceMs}
+                >
+                  <p className="session-waiting__title">
+                    {sessionState === 'reconnecting'
+                      ? 'Connection lost — reconnecting…'
+                      : sessionState === 'connecting'
+                        ? 'Establishing encrypted P2P channel…'
+                        : 'Peer disconnected — waiting for them to reconnect.'}
+                  </p>
+                  <p className="session-waiting__grace">{graceNote}</p>
                   <button onClick={p2pDisconnect} className="disconnect-btn">
                     Disconnect
                   </button>
@@ -537,4 +645,26 @@ export default function App() {
       )}
     </div>
   );
+}
+
+function readPairCodeFromHash(): string | null {
+  const hash = window.location.hash;
+  if (!hash.startsWith('#pair=')) {
+    return null;
+  }
+  const raw = hash.slice('#pair='.length).split('&')[0];
+  if (!raw) {
+    return null;
+  }
+  try {
+    return decodeURIComponent(raw).trim().toUpperCase() || null;
+  } catch {
+    return raw.trim().toUpperCase() || null;
+  }
+}
+
+function clearPairFragment(): void {
+  if (window.location.hash.startsWith('#pair=')) {
+    window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+  }
 }

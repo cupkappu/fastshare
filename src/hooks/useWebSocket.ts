@@ -2,11 +2,16 @@ import { useState, useCallback, useEffect, useRef } from 'react';
 import { wsClient } from '../services/wsClient';
 import { fileTransferService } from '../services/fileTransfer';
 import { Client, PairedPeer, PairEstablishedPayload, PairingConfig, ServerHelloPayload } from '../types';
+import { formatPairingError } from '../utils/pairingErrors';
+
+const RESUME_TOKEN_STORAGE_KEY = 'fastshare-relay-resume-token';
+const DEFAULT_DISCONNECT_GRACE_MS = 300000;
 
 interface ServerConfigState {
   publicMode: boolean;
   discoveryEnabled: boolean;
   pairing: PairingConfig;
+  disconnectGraceMs: number;
 }
 
 const DEFAULT_PAIRING: PairingConfig = {
@@ -18,14 +23,17 @@ const DEFAULT_SERVER_CONFIG: ServerConfigState = {
   publicMode: true,
   discoveryEnabled: false,
   pairing: DEFAULT_PAIRING,
+  disconnectGraceMs: DEFAULT_DISCONNECT_GRACE_MS,
 };
 
 export interface UseWebSocketReturn {
   connected: boolean;
+  registered: boolean;
   clientId: string | null;
   clientName: string | null;
   ownName: string | null;
   pairedPeer: PairedPeer | null;
+  peerOnline: boolean;
   clients: Client[];
   error: string | null;
   shortCode: string | null;
@@ -33,6 +41,7 @@ export interface UseWebSocketReturn {
   publicMode: boolean;
   discoveryEnabled: boolean;
   pairingConfig: PairingConfig;
+  disconnectGraceMs: number;
   refreshClients: () => void;
   pairWithDiscovered: (clientId: string) => Promise<void>;
   connectWithCode: (shortCode: string) => Promise<void>;
@@ -42,10 +51,20 @@ export interface UseWebSocketReturn {
   sendText: (text: string) => void;
 }
 
+function readStoredResumeToken(): string | null {
+  try {
+    return window.sessionStorage.getItem(RESUME_TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
 export function useWebSocket(): UseWebSocketReturn {
   const [connected, setConnected] = useState(false);
+  const [registered, setRegistered] = useState(false);
   const [ownName, setOwnName] = useState<string | null>(null);
   const [pairedPeer, setPairedPeer] = useState<PairedPeer | null>(null);
+  const [peerOnline, setPeerOnline] = useState(false);
   const [clients, setClients] = useState<Client[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [shortCode, setShortCode] = useState<string | null>(null);
@@ -56,37 +75,66 @@ export function useWebSocket(): UseWebSocketReturn {
   const codeRef = useRef<string | null>(null);
   const deviceIdRef = useRef<string>('');
   const serverConfigRef = useRef<ServerConfigState>(DEFAULT_SERVER_CONFIG);
+  const tokenRef = useRef<string | null>(readStoredResumeToken());
+  const resumePendingRef = useRef(false);
+
+  const storeToken = useCallback((token: string | null) => {
+    tokenRef.current = token;
+    try {
+      if (token) {
+        window.sessionStorage.setItem(RESUME_TOKEN_STORAGE_KEY, token);
+      } else {
+        window.sessionStorage.removeItem(RESUME_TOKEN_STORAGE_KEY);
+      }
+    } catch {
+      // sessionStorage unavailable; token stays in memory only.
+    }
+  }, []);
 
   const clearLocalPairing = useCallback(() => {
     sessionRef.current = null;
     fileTransferService.clearSession();
     setPairedPeer(null);
+    setPeerOnline(false);
     codeRef.current = null;
     setShortCode(null);
     setShortCodeExpiry(null);
-  }, []);
+    storeToken(null);
+  }, [storeToken]);
 
-  const establishPair = useCallback((payload: PairEstablishedPayload) => {
-    if (!payload?.sessionId || !payload.peer?.deviceId) {
-      throw new Error('Invalid pairing response');
-    }
-    const previous = sessionRef.current;
-    if (previous && previous.sessionId !== payload.sessionId) {
-      fileTransferService.clearSession();
-    }
-    const peer: PairedPeer = {
-      deviceId: payload.peer.deviceId,
-      displayName: payload.peer.displayName || 'Unknown Device',
-    };
-    sessionRef.current = { sessionId: payload.sessionId, peer };
-    fileTransferService.setSession(payload.sessionId, peer.deviceId);
-    codeRef.current = null;
-    setShortCode(null);
-    setShortCodeExpiry(null);
-    setPairedPeer(peer);
-    setError(null);
-    return sessionRef.current;
-  }, []);
+  const establishPair = useCallback(
+    (payload: PairEstablishedPayload, peerConnected = true) => {
+      if (!payload?.sessionId || !payload.peer?.deviceId) {
+        throw new Error('Invalid pairing response');
+      }
+      const previous = sessionRef.current;
+      if (previous && previous.sessionId !== payload.sessionId) {
+        fileTransferService.clearSession();
+      }
+      const peer: PairedPeer = {
+        deviceId: payload.peer.deviceId,
+        displayName: payload.peer.displayName || 'Unknown Device',
+      };
+      sessionRef.current = { sessionId: payload.sessionId, peer };
+      fileTransferService.setSession(payload.sessionId, peer.deviceId);
+      if (typeof payload.resumeToken === 'string' && payload.resumeToken) {
+        storeToken(payload.resumeToken);
+      }
+      if (typeof payload.deviceId === 'string' && payload.deviceId) {
+        deviceIdRef.current = payload.deviceId;
+        localStorage.setItem('fastshare-relay-device-id', payload.deviceId);
+        wsClient.setDeviceId(payload.deviceId);
+      }
+      codeRef.current = null;
+      setShortCode(null);
+      setShortCodeExpiry(null);
+      setPairedPeer(peer);
+      setPeerOnline(peerConnected);
+      setError(null);
+      return sessionRef.current;
+    },
+    [storeToken]
+  );
 
   const applyServerConfig = useCallback((raw: Partial<ServerHelloPayload> | null) => {
     if (!raw) {
@@ -106,6 +154,10 @@ export function useWebSocket(): UseWebSocketReturn {
             : DEFAULT_PAIRING.maxAttempts,
         verifyWindowMs: raw.pairing?.verifyWindowMs,
       },
+      disconnectGraceMs:
+        typeof raw.disconnectGraceMs === 'number'
+          ? raw.disconnectGraceMs
+          : DEFAULT_DISCONNECT_GRACE_MS,
     };
     serverConfigRef.current = next;
     setServerConfig(next);
@@ -122,6 +174,7 @@ export function useWebSocket(): UseWebSocketReturn {
       }
       switch (message.type) {
         case 'hello':
+          resumePendingRef.current = false;
           applyServerConfig(message.payload as ServerHelloPayload);
           setConnected(true);
           wsClient.register(deviceIdRef.current);
@@ -131,7 +184,9 @@ export function useWebSocket(): UseWebSocketReturn {
             name?: string;
             deviceId?: string;
             discoveryEnabled?: boolean;
+            disconnectGraceMs?: number;
           };
+          setRegistered(true);
           if (typeof payload?.deviceId === 'string') {
             deviceIdRef.current = payload.deviceId;
             localStorage.setItem('fastshare-relay-device-id', payload.deviceId);
@@ -139,10 +194,23 @@ export function useWebSocket(): UseWebSocketReturn {
           if (typeof payload?.name === 'string') {
             setOwnName(payload.name);
           }
+          if (typeof payload?.disconnectGraceMs === 'number') {
+            applyServerConfig({
+              publicMode: serverConfigRef.current.publicMode,
+              discoveryEnabled: serverConfigRef.current.discoveryEnabled,
+              pairing: serverConfigRef.current.pairing,
+              disconnectGraceMs: payload.disconnectGraceMs,
+            });
+          }
           if (payload?.discoveryEnabled || serverConfigRef.current.discoveryEnabled) {
             wsClient.getClients();
           } else {
             setClients([]);
+          }
+          const token = tokenRef.current;
+          if (token && !resumePendingRef.current) {
+            resumePendingRef.current = true;
+            wsClient.resumeSession(token);
           }
           break;
         }
@@ -173,14 +241,62 @@ export function useWebSocket(): UseWebSocketReturn {
           }
           break;
         }
+        case 'pair-resumed': {
+          const payload = message.payload as PairEstablishedPayload;
+          resumePendingRef.current = false;
+          if (typeof payload.disconnectGraceMs === 'number') {
+            applyServerConfig({
+              ...serverConfigRef.current,
+              disconnectGraceMs: payload.disconnectGraceMs,
+            });
+          }
+          try {
+            establishPair(payload, payload.peerConnected !== false);
+          } catch (err) {
+            setError(err instanceof Error ? err.message : 'Invalid resume response');
+          }
+          break;
+        }
+        case 'peer-resumed': {
+          const payload = message.payload as {
+            sessionId?: string;
+            peer?: { deviceId?: string; displayName?: string };
+          };
+          const session = sessionRef.current;
+          if (session && payload.sessionId === session.sessionId) {
+            const peer = payload.peer?.deviceId
+              ? {
+                  deviceId: payload.peer.deviceId,
+                  displayName: payload.peer.displayName || session.peer.displayName,
+                }
+              : session.peer;
+            sessionRef.current = { sessionId: session.sessionId, peer };
+            fileTransferService.setSession(session.sessionId, peer.deviceId);
+            setPairedPeer(peer);
+            setPeerOnline(true);
+            setError(null);
+          }
+          break;
+        }
         case 'peer-disconnect': {
-          const payload = message.payload as { sessionId?: string; from?: string };
+          const payload = message.payload as {
+            sessionId?: string;
+            from?: string;
+            sessionRetained?: boolean;
+          };
           const session = sessionRef.current;
           if (
             session &&
             (payload.sessionId === session.sessionId || payload.from === session.peer.deviceId)
           ) {
-            clearLocalPairing();
+            if (payload.sessionRetained === true) {
+              // Peer went offline; session is retained and waiting (no grace timer
+              // starts until both peers are disconnected). Keep our resume token.
+              fileTransferService.clearSession();
+              setPeerOnline(false);
+            } else {
+              clearLocalPairing();
+            }
           }
           break;
         }
@@ -213,8 +329,22 @@ export function useWebSocket(): UseWebSocketReturn {
           break;
         }
         case 'error': {
-          const payload = message.payload as { message?: string; originalType?: string };
+          const payload = message.payload as {
+            code?: string;
+            message?: string;
+            originalType?: string;
+          };
           if (payload?.originalType === 'peer-disconnect') {
+            break;
+          }
+          if (payload?.originalType === 'resume-session') {
+            resumePendingRef.current = false;
+            if (payload.code === 'RESUME_ALREADY_ATTACHED') {
+              setError(formatPairingError(payload, 'Session is already active'));
+              break;
+            }
+            clearLocalPairing();
+            setError(formatPairingError(payload, 'Reconnect failed'));
             break;
           }
           setError(payload?.message || 'Relay error');
@@ -227,11 +357,23 @@ export function useWebSocket(): UseWebSocketReturn {
       if (!active) {
         return;
       }
+      if (state === 'open') {
+        setConnected(true);
+        return;
+      }
       if (state === 'closed') {
         setConnected(false);
+        setRegistered(false);
         setClients([]);
         setOwnName(null);
-        clearLocalPairing();
+        if (sessionRef.current) {
+          // Keep the session/token so the next connection can resume within
+          // the server-side disconnect grace window.
+          fileTransferService.clearSession();
+          setPeerOnline(false);
+        } else {
+          clearLocalPairing();
+        }
       }
     });
 
@@ -243,13 +385,8 @@ export function useWebSocket(): UseWebSocketReturn {
 
     return () => {
       active = false;
-      const session = sessionRef.current;
-      if (session && wsClient.isConnected()) {
-        wsClient.sendPeerDisconnect(session.sessionId, session.peer.deviceId, 'client-unmount');
-      } else if (codeRef.current && wsClient.isConnected()) {
-        wsClient.revokeShortCode(codeRef.current).catch(() => undefined);
-      }
-      clearLocalPairing();
+      // Do not send peer-disconnect here: page unload/reload is a transient
+      // disconnect and should be resumable. Explicit Unpair/Disconnect sends it.
       unsubMessage();
       unsubState();
       wsClient.disconnect();
@@ -300,7 +437,7 @@ export function useWebSocket(): UseWebSocketReturn {
         const result = await wsClient.verifyShortCode(code.trim());
         establishPair(result);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Invalid short code');
+        setError(formatPairingError(err, 'Invalid short code'));
       }
     },
     [establishPair]
@@ -316,7 +453,7 @@ export function useWebSocket(): UseWebSocketReturn {
         const result = await wsClient.lanConnect(clientId);
         establishPair(result);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Pairing failed');
+        setError(formatPairingError(err, 'Pairing failed'));
       }
     },
     [establishPair]
@@ -346,10 +483,12 @@ export function useWebSocket(): UseWebSocketReturn {
 
   return {
     connected,
+    registered,
     clientId: pairedPeer?.deviceId ?? null,
     clientName: pairedPeer?.displayName ?? null,
     ownName,
     pairedPeer,
+    peerOnline,
     clients,
     error,
     shortCode,
@@ -357,6 +496,7 @@ export function useWebSocket(): UseWebSocketReturn {
     publicMode: serverConfig.publicMode,
     discoveryEnabled: serverConfig.discoveryEnabled,
     pairingConfig: serverConfig.pairing,
+    disconnectGraceMs: serverConfig.disconnectGraceMs,
     refreshClients,
     pairWithDiscovered,
     connectWithCode,
