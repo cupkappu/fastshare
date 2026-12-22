@@ -8,7 +8,7 @@
 ## Phase 1 (2026-12-22): TTL semantics, reconnect grace, resume tokens, QR pairing
 
 **Branch**: `feat/phase1-ttl-qr` (based on `main` at `d3b6643`)
-**PR**: https://github.com/cupkappu/fastshare/pull/4 (draft, open; head `__HEAD__`)
+**PR**: https://github.com/cupkappu/fastshare/pull/4 (draft, open; code commit `7c77d792bd1ad0323f6201cd535eb8d7045407e8`, followed by a test-timing/report commit on the same branch)
 **Deployment**: none. Not merged. Not deployed. No production/Caddy changes, real domains, devices, or secrets used; all verification used isolated loopback servers, synthetic data, and local browser contexts.
 **Scope**: Phase 1 only. No header identity, account discovery, or Caddy changes (Phase 2). Public-mode isolation, server-generated IDs, no IP/proxy trust, and all existing pairing/session authorization invariants are preserved.
 
@@ -34,7 +34,7 @@
 | Protocol/security (existing + Phase 1) | `CI=true PLAYWRIGHT_PORT=5373 npx playwright test tests/e2e/protocol-security.spec.ts tests/e2e/phase1-ttl-qr-protocol.spec.ts --workers=1 --retries=0` | PASS — 13/13 (8 existing protocol-security + 5 Phase 1; part of full suite; existing suite also passed standalone 8/8) |
 | Full Playwright suite | `CI=true PLAYWRIGHT_PORT=5373 PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" npx playwright test --workers=1 --retries=0 --reporter=line` | **47 passed (2.7m)** with zero retries (36 existing + 5 Phase 1 protocol + 6 Phase 1 browser) |
 | Compose config | `docker compose -f docker-compose.yml config` (+ dev/test-p2p) | PASS — all three compose configs render `DISCONNECT_GRACE_SECONDS=300`; main compose remains loopback-only `host_ip: 127.0.0.1`, published `8459` |
-| Remote GitHub Actions CI | __CI__ | __CI_RESULT__ |
+| Remote GitHub Actions CI | run `50971740895` (PR #4, code commit `7c77d792bd`): `build` + `test` jobs on Ubuntu/Node 20 | **build PASS (20s), test PASS (2m23s)**; `docker` job skipped by workflow (push-only). Final branch head is a test-timing/report-only follow-up (browser test grace window 3s, verify window 60s; no runtime changes) and triggers the same workflow. |
 
 Phase 1 coverage (automated):
 - `tests/e2e/phase1-ttl-qr-protocol.spec.ts` (5 tests): config bounds; T1/T4 do not expire active sessions; one-peer disconnect waiting past grace; both-disconnect T3 grace; valid resume with token rotation; replay/wrong-endpoint rejection; `RESUME_ALREADY_ATTACHED` non-consumption; grace expiry cleanup of session/transfers/tokens; explicit unpair immediate revoke (including while peer offline); new-code abandonment of waiting session; grace=0; invalid token metadata isolation; no short code/resume token in server logs.
@@ -50,7 +50,8 @@ Phase 1 coverage (automated):
 
 ### Cleanup checklist (Phase 1)
 
-- [ ] Local test backends stopped; no test listeners left; temporary build/test artifacts handled per task report.
+- [x] Local test backends stopped; no test listeners left on test ports (5373/8459 verified free); temporary `/tmp/fastshare-*` logs and generated Playwright artifacts removed after verification.
+- [x] Local browser spec re-run after test-timing tweak (grace 3s / verify window 60s, no runtime changes): 6/6 passed in 41.9s; full 47-test suite passed 47/47 on the code commit.
 - [x] No production systems, real domains, external devices, credentials, Caddy config, or deployment changes; no merge/deploy performed.
 - [x] No short codes or resume tokens persisted in server logs, repo files, URLs, or analytics; tests assert absence from server and browser logs and URLs.
 - [x] Changes confined to the feature branch `feat/phase1-ttl-qr`; PR opened for review only.

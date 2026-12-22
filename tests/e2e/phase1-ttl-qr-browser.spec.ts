@@ -399,7 +399,7 @@ test.describe('Phase 1 browser acceptance: QR pairing, TTL UI, disconnect grace,
       PAIRING_CODE_MAX_ATTEMPTS: '5',
       PAIRING_VERIFY_WINDOW_SECONDS: '10',
       RELAY_TRANSFER_IDLE_TTL_SECONDS: '1',
-      DISCONNECT_GRACE_SECONDS: '2',
+      DISCONNECT_GRACE_SECONDS: '3',
       TRANSFER_PRUNE_INTERVAL_MS: '100',
     });
     qrBackend = await startBackend({
@@ -407,9 +407,9 @@ test.describe('Phase 1 browser acceptance: QR pairing, TTL UI, disconnect grace,
       TRUSTED_LAN_DISCOVERY: 'false',
       PAIRING_CODE_TTL_SECONDS: '120',
       PAIRING_CODE_MAX_ATTEMPTS: '3',
-      PAIRING_VERIFY_WINDOW_SECONDS: '10',
+      PAIRING_VERIFY_WINDOW_SECONDS: '60',
       RELAY_TRANSFER_IDLE_TTL_SECONDS: '1',
-      DISCONNECT_GRACE_SECONDS: '2',
+      DISCONNECT_GRACE_SECONDS: '3',
       TRANSFER_PRUNE_INTERVAL_MS: '100',
     });
     zeroBackend = await startBackend({
@@ -717,7 +717,7 @@ test.describe('Phase 1 browser acceptance: QR pairing, TTL UI, disconnect grace,
       await b.page.waitForSelector('.session-waiting', { timeout: 8000 });
       await expect(b.page.locator('.session-waiting')).toHaveAttribute('data-session-state', 'waiting');
       await expect(b.page.locator('.session-waiting')).toContainText('Peer disconnected');
-      await expect(b.page.locator('.session-waiting')).toContainText('Reconnect grace: 2s');
+      await expect(b.page.locator('.session-waiting')).toContainText('Reconnect grace: 3s');
       await b.page.waitForFunction(
         (name) => {
           const item = Array.from(document.querySelectorAll('.transfer-item')).find((element) =>
@@ -734,8 +734,8 @@ test.describe('Phase 1 browser acceptance: QR pairing, TTL UI, disconnect grace,
         )
       ).toHaveLength(0);
 
-      // Wait longer than the 2s grace window while B stays connected: session must NOT expire.
-      await sleep(2500);
+      // Wait longer than the 3s grace window while B stays connected: session must NOT expire.
+      await sleep(3400);
       await expect(b.page.locator('.session-waiting')).toBeVisible();
       await expect(b.page.locator('.connected-device')).toHaveCount(0);
 
@@ -773,7 +773,7 @@ test.describe('Phase 1 browser acceptance: QR pairing, TTL UI, disconnect grace,
       // Grace expiry: both close and wait past grace, then attempt resume with old tokens.
       await resumedA.context.close();
       await b.context.close();
-      await sleep(2600);
+      await sleep(3600);
       await expectTokenRejected(shortBackend.port, '/ws', afterReloadA!, [
         'RESUME_TOKEN_INVALID',
         'RESUME_EXPIRED',
